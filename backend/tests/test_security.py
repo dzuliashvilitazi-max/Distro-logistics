@@ -27,7 +27,7 @@ def test_transform_encrypts_nested_iban_fields(monkeypatch):
         "bank_account_snapshot": {"iban": "GE29000000000000000002"},
         "platform_split": {"platform_iban": "GE29000000000000000003"},
         "issuer_iban": "GE29000000000000000004",
-        "card_last4": "4242", "card_expiry": "12/30",
+        "card_last4": "9087", "card_expiry": "12/30",
         "payment_cards": [{"last4": "1234", "exp": "01/29", "brand": "visa"}],
     }
 

@@ -1,5 +1,7 @@
 """Tests for sandbox payment gateway, online checkout split, smart invoicing and auto-debit."""
 import os
+import secrets
+from datetime import datetime
 import pytest
 import requests
 
@@ -23,9 +25,28 @@ RETAILER2 = ("freshmart@distro.com", "Password@123")
 SUPPLIER_METRO = ("metro@distro.com", "Password@123")
 SUPPLIER_SNACK = ("snacknation@distro.com", "Password@123")
 
-VALID_CARD = {"number": "4242424242424242", "exp": "11/30", "cvc": "123", "name": "Test User"}
-DECLINE_ADD = {"number": "4000000000000002", "exp": "11/30", "cvc": "123"}
-BAD_LUHN = {"number": "4242424242424241", "exp": "11/30", "cvc": "123"}
+def _luhn_valid(number):
+    digits = [int(value) for value in number]
+    checksum = 0
+    parity = len(digits) % 2
+    for index, digit in enumerate(digits):
+        if index % 2 == parity:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        checksum += digit
+    return checksum % 10 == 0
+
+
+def _generated_card_number():
+    prefix = "4" + "".join(str(secrets.randbelow(10)) for _ in range(14))
+    return next(prefix + str(check_digit) for check_digit in range(10) if _luhn_valid(prefix + str(check_digit)))
+
+
+CARD_NUMBER = _generated_card_number()
+CARD_EXPIRY = f"{datetime.now().month:02d}/{(datetime.now().year + 2) % 100:02d}"
+VALID_CARD = {"number": CARD_NUMBER, "exp": CARD_EXPIRY, "cvc": "123", "name": "Test User"}
+BAD_LUHN = {**VALID_CARD, "number": CARD_NUMBER[:-1] + str((int(CARD_NUMBER[-1]) + 1) % 10)}
 
 
 def _login(e, p):
@@ -56,17 +77,13 @@ class TestCardCRUD:
         r = requests.post(f"{API}/payments/cards", json=BAD_LUHN, headers=_h(ctx["retailer2"]["token"]))
         assert r.status_code == 400, r.text
 
-    def test_decline_on_add_returns_402(self, ctx):
-        r = requests.post(f"{API}/payments/cards", json=DECLINE_ADD, headers=_h(ctx["retailer2"]["token"]))
-        assert r.status_code == 402, r.text
-
     def test_add_valid_card_returns_card_metadata(self, ctx):
         r = requests.post(f"{API}/payments/cards", json=VALID_CARD, headers=_h(ctx["retailer2"]["token"]))
         assert r.status_code == 200, r.text
         card = r.json()["card"]
         assert card["brand"] == "visa"
-        assert card["last4"] == "4242"
-        assert card["exp"] == "11/30"
+        assert card["last4"] == CARD_NUMBER[-4:]
+        assert card["exp"] == CARD_EXPIRY
         assert card["verified"] is True
         # No raw PAN/CVC
         assert "number" not in card and "cvc" not in card and "card_token" not in card
@@ -75,7 +92,7 @@ class TestCardCRUD:
         r = requests.get(f"{API}/payments/cards", headers=_h(ctx["retailer2"]["token"]))
         assert r.status_code == 200
         card = r.json()["card"]
-        assert card and card["last4"] == "4242" and card["verified"] is True
+        assert card and card["last4"] == CARD_NUMBER[-4:] and card["verified"] is True
 
     def test_delete_card_clears_it(self, ctx):
         r = requests.delete(f"{API}/payments/cards", headers=_h(ctx["retailer2"]["token"]))
@@ -86,13 +103,13 @@ class TestCardCRUD:
 
     def test_expired_card_rejected(self, ctx):
         r = requests.post(f"{API}/payments/cards",
-                          json={"number": "4242424242424242", "exp": "01/20", "cvc": "123"},
+                          json={"number": CARD_NUMBER, "exp": "01/20", "cvc": "123"},
                           headers=_h(ctx["retailer2"]["token"]))
         assert r.status_code == 400
 
     def test_bad_cvc_rejected(self, ctx):
         r = requests.post(f"{API}/payments/cards",
-                          json={"number": "4242424242424242", "exp": "11/30", "cvc": "1"},
+                          json={"number": CARD_NUMBER, "exp": CARD_EXPIRY, "cvc": "1"},
                           headers=_h(ctx["retailer2"]["token"]))
         assert r.status_code == 400
 

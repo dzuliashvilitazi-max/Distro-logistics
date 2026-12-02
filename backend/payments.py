@@ -14,11 +14,6 @@ class CardError(Exception):
     pass
 
 
-# Test cards that fail at specific stages (align with common processor test data).
-DECLINE_ON_ADD = {"4000000000000002"}       # declined during validation hold
-DECLINE_ON_CHARGE = {"4000000000000341"}    # saves fine, declines on later charge/auto-debit
-
-
 def _digits(s: str) -> str:
     return "".join(ch for ch in (s or "") if ch.isdigit())
 
@@ -60,12 +55,7 @@ def validate_card(number: str, exp: str, cvc: str) -> dict:
         raise CardError("Card has expired")
     if len(_digits(cvc)) not in (3, 4):
         raise CardError("Invalid CVC")
-    sim = "ok"
-    if num in DECLINE_ON_ADD:
-        sim = "decline_add"
-    elif num in DECLINE_ON_CHARGE:
-        sim = "charge_decline"
-    return {"brand": card_brand(num), "last4": num[-4:], "exp": f"{mm:02d}/{yy:02d}", "sim_status": sim}
+    return {"brand": card_brand(num), "last4": num[-4:], "exp": f"{mm:02d}/{yy:02d}", "sim_status": "ok"}
 
 
 def gen_token() -> str:

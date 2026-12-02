@@ -59,7 +59,7 @@ export function CardForm({ note, onCardSaved }) {
 
       <div className="mt-3 space-y-2" data-testid="saved-cards-list">
         {loading && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />}
-        {!loading && cards.length === 0 && <p className="text-sm text-muted-foreground">ბარათი ჯერ არ არის მიბმული.</p>}
+        {!loading && cards.length === 0 && <p className="text-sm text-muted-foreground">{t("card.empty")}</p>}
         {cards.map((c) => (
           <div key={c.id} className="flex items-center justify-between rounded-lg bg-secondary/60 px-3 py-2.5" data-testid={`saved-card-${c.id}`}>
             <span className="flex items-center gap-2 text-sm font-medium" data-testid="card-on-file">
@@ -91,10 +91,10 @@ export function CardForm({ note, onCardSaved }) {
         </div>
       ) : (
         <Button variant="outline" className="mt-3 w-full" onClick={() => setAdding(true)} data-testid="add-card-btn">
-          <Plus className="mr-1 h-4 w-4" /> ახალი ბარათის დამატება
+          <Plus className="mr-1 h-4 w-4" /> {t("card.add")}
         </Button>
       )}
-      <p className="mt-2 text-xs text-muted-foreground">{t("card.sandboxNote")}{note ? ` ${note}` : ""}</p>
+      {note && <p className="mt-2 text-xs text-muted-foreground">{note}</p>}
     </div>
   );
 }

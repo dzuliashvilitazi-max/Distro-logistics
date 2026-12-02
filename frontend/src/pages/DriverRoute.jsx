@@ -275,7 +275,6 @@ export default function DriverRoute() {
             <div className="flex flex-wrap items-center gap-4 px-3 py-3 text-xs text-muted-foreground">
               <span className="inline-flex items-center gap-2"><span className="h-3 w-3 rounded-full bg-info" />{t("route.startPoint")}</span>
               <span className="inline-flex items-center gap-2"><span className="h-3 w-3 rounded-full bg-processing" />{t("route.deliveryStop")}</span>
-              <span className="ml-auto">{route.provider}</span>
             </div>
           </section>
           {gpsError && <p role="status" className="rounded-lg border border-processing/30 bg-processing/5 px-3 py-2 text-xs text-muted-foreground">{gpsError}</p>}

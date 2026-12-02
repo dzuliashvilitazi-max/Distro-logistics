@@ -573,7 +573,6 @@ export default function DeliveryRoute() {
               <div className="flex flex-wrap items-center gap-4 px-3 py-3 text-xs text-muted-foreground">
                 <span className="inline-flex items-center gap-2"><span className="inline-block h-3 w-3 rounded-full bg-info" />{t("route.startPoint")}</span>
                 <span className="inline-flex items-center gap-2"><span className="inline-block h-3 w-3 rounded-full bg-processing" />{t("route.deliveryStop")}</span>
-                <span className="ml-auto">{route.provider}</span>
               </div>
             </section>
 

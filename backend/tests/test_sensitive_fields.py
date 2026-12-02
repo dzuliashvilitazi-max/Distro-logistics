@@ -14,7 +14,7 @@ def test_legacy_sensitive_fields_are_migrated_before_startup(monkeypatch):
         await database.users.insert_one({
             "id": "supplier-1", "iban": "GE29000000000000000000",
             "bank_accounts": [{"iban": "GE29000000000000000001"}],
-            "card_last4": "4242", "card_expiry": "12/30",
+            "card_last4": "9087", "card_expiry": "12/30",
             "payment_cards": [{"last4": "1234", "exp": "01/29", "token": "old-token"}],
             "card_token": "legacy-token",
         })
@@ -50,7 +50,7 @@ def test_legacy_sensitive_fields_are_migrated_before_startup(monkeypatch):
 def test_public_user_serializer_never_exposes_password_or_payment_tokens(monkeypatch):
     monkeypatch.setenv("FIELD_ENCRYPTION_KEY", base64.urlsafe_b64encode(b"u" * 32).decode())
     stored = server.safeguards.transform_iban_fields({
-        "id": "supplier-1", "iban": "GE29000000000000000000", "card_last4": "4242",
+        "id": "supplier-1", "iban": "GE29000000000000000000", "card_last4": "9087",
         "card_token": "secret-token", "payment_cards": [{"token": "nested-secret"}],
         "password_hash": "password-hash", "_id": "mongo-id",
     }, encrypt=True)
@@ -58,6 +58,6 @@ def test_public_user_serializer_never_exposes_password_or_payment_tokens(monkeyp
     public = server.public_user_document(stored)
 
     assert public["iban"] == "GE29000000000000000000"
-    assert public["card_last4"] == "4242"
+    assert public["card_last4"] == "9087"
     assert "password_hash" not in public and "card_token" not in public
     assert "payment_cards" not in public and "_id" not in public

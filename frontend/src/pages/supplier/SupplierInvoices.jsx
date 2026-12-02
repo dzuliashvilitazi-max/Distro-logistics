@@ -217,7 +217,7 @@ export default function SupplierInvoices() {
             <DialogTitle>{t("bill.addCardForPayment")}</DialogTitle>
             <DialogDescription>{t("bill.addCardForPaymentBody").replace("{invoice}", addCardInvoice?.invoice_no || "")}</DialogDescription>
           </DialogHeader>
-          <CardForm note={t("card.sandboxNote")} onCardSaved={(card) => {
+          <CardForm onCardSaved={(card) => {
             setCards((current) => [...current.filter((item) => item.id !== card.id), card]);
             const invoice = addCardInvoice;
             setAddCardInvoice(null);

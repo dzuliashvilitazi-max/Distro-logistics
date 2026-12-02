@@ -85,7 +85,7 @@ export function CityMultiSelect({
                 if (e.key === "Escape") setOpen(false);
                 if (e.key === "Enter") { e.preventDefault(); if (options.length === 1 && !all) toggle(options[0]); }
               }}
-              placeholder={searchLabel === "common.search" ? "Search…" : searchLabel}
+              placeholder={searchLabel}
               className="h-9 w-full rounded-md border border-input bg-background pl-8 pr-2 text-sm outline-none"
               data-testid={`${idPrefix}-search`}
             />
