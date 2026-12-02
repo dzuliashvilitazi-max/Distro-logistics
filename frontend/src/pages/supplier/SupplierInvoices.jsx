@@ -4,7 +4,8 @@ import { api, formatApiError } from "@/lib/api";
 import { useI18n } from "@/context/I18nContext";
 import { StatusBadge } from "@/components/StatusBadge";
 import { CardForm } from "@/components/CardForm";
-import { FileText, Download, AlertTriangle, Loader2 } from "lucide-react";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { FileText, Download, AlertTriangle, CreditCard, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "sonner";
@@ -16,11 +17,34 @@ export default function SupplierInvoices() {
   const [invoices, setInvoices] = useState(null);
   const [filter, setFilter] = useState("all");
   const [downloading, setDownloading] = useState("");
+  const [cards, setCards] = useState([]);
+  const [cardsLoading, setCardsLoading] = useState(true);
+  const [paying, setPaying] = useState("");
+  const [paymentTarget, setPaymentTarget] = useState(null);
+  const [addCardInvoice, setAddCardInvoice] = useState(null);
+  const [loadError, setLoadError] = useState("");
   const [searchParams] = useSearchParams();
   const requestedInvoiceId = searchParams.get("invoice");
 
-  const load = () => api.get("/invoices").then((r) => setInvoices(r.data)).catch(() => setInvoices([]));
+  const load = async () => {
+    try {
+      const { data } = await api.get("/invoices");
+      setInvoices(data);
+      setLoadError("");
+    } catch (error) {
+      setInvoices((current) => current || []);
+      setLoadError(formatApiError(error.response?.data?.detail) || t("bill.loadError"));
+    }
+  };
   useEffect(() => { load(); }, []);
+  useEffect(() => {
+    let active = true;
+    api.get("/payments/cards")
+      .then(({ data }) => { if (active) setCards(data.cards || []); })
+      .catch(() => { if (active) setCards([]); })
+      .finally(() => { if (active) setCardsLoading(false); });
+    return () => { active = false; };
+  }, []);
   useEffect(() => {
     if (!requestedInvoiceId || !invoices?.some((invoice) => invoice.id === requestedInvoiceId)) return undefined;
     const timer = setTimeout(() => {
@@ -36,14 +60,51 @@ export default function SupplierInvoices() {
     setDownloading(inv.id);
     try {
       const res = await api.get(`/invoices/${inv.id}/pdf`, { responseType: "blob" });
-      const url = URL.createObjectURL(new Blob([res.data], { type: "application/pdf" }));
-      window.open(url, "_blank");
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
-    } catch (e) {
-      toast.error(formatApiError(e.response?.data?.detail));
+      const blob = res.data instanceof Blob ? res.data : new Blob([res.data], { type: "application/pdf" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const safeInvoiceNo = String(inv.invoice_no || inv.id).replace(/[^a-zA-Z0-9._-]+/g, "_");
+      link.href = url;
+      link.download = `${safeInvoiceNo}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (error) {
+      let detail = error.response?.data?.detail;
+      if (error.response?.data instanceof Blob) {
+        try { detail = JSON.parse(await error.response.data.text()).detail || detail; } catch { /* use generic error */ }
+      }
+      toast.error(formatApiError(detail) || t("bill.pdfError"));
     } finally {
       setDownloading("");
     }
+  };
+
+  const payInvoice = async (invoice, cardId) => {
+    if (!invoice || !cardId || paying) return;
+    setPaying(invoice.id);
+    try {
+      const { data } = await api.post(`/invoices/${encodeURIComponent(invoice.id)}/pay`, { card_id: cardId }, {
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+      });
+      toast.success(t("bill.paidSuccess"));
+      setPaymentTarget(null);
+      setAddCardInvoice(null);
+      setInvoices((current) => (current || []).map((item) => item.id === invoice.id
+        ? { ...item, ...data.invoice, effective_status: "paid" }
+        : item));
+      await load();
+    } catch (error) {
+      toast.error(formatApiError(error.response?.data?.detail) || t("bill.payError"));
+    } finally {
+      setPaying("");
+    }
+  };
+
+  const requestInvoicePayment = (invoice) => {
+    if (cards.length) setPaymentTarget({ invoice, card: cards[0] });
+    else setAddCardInvoice(invoice);
   };
 
   if (invoices === null) return (
@@ -60,6 +121,7 @@ export default function SupplierInvoices() {
         <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">{t("bill.invoicesTitle")}</h1>
         <p className="mt-1 text-sm text-muted-foreground">{t("bill.subtitle")}</p>
       </div>
+      {loadError && <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{loadError} <Button size="sm" variant="outline" className="ml-2" onClick={load}>{t("common.retry")}</Button></p>}
 
       {frozen && (
         <div data-testid="frozen-banner" className="flex items-start gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-500">
@@ -113,10 +175,18 @@ export default function SupplierInvoices() {
                   <td className="px-4 py-3 text-right font-semibold">{money(inv.amount)}</td>
                   <td className="px-4 py-3"><StatusBadge status={inv.effective_status} testid={`invoice-status-${inv.invoice_no}`} /></td>
                   <td className="px-4 py-3 text-right">
-                    <Button size="sm" variant="outline" onClick={() => downloadPdf(inv)} data-testid={`download-invoice-${inv.invoice_no}`}>
-                      {downloading === inv.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}
-                      {t("bill.download")}
-                    </Button>
+                    <div className="flex flex-wrap justify-end gap-2">
+                      <Button size="sm" variant="outline" onClick={() => downloadPdf(inv)} disabled={downloading === inv.id} data-testid={`download-invoice-${inv.invoice_no}`}>
+                        {downloading === inv.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}
+                        {t("bill.download")}
+                      </Button>
+                      {["pending", "overdue"].includes(inv.effective_status) && (
+                        <Button size="sm" onClick={() => requestInvoicePayment(inv)} disabled={cardsLoading || paying === inv.id} data-testid={`pay-invoice-${inv.invoice_no}`}>
+                          {paying === inv.id ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <CreditCard className="mr-1.5 h-4 w-4" />}
+                          {t("bill.payNow")}
+                        </Button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -124,6 +194,37 @@ export default function SupplierInvoices() {
           </table>
         </div>
       )}
+
+      <Dialog open={!!paymentTarget} onOpenChange={(open) => !open && !paying && setPaymentTarget(null)}>
+        <DialogContent className="bg-card sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("bill.confirmPaymentTitle")}</DialogTitle>
+            <DialogDescription>{t("bill.confirmPaymentBody").replace("{invoice}", paymentTarget?.invoice.invoice_no || "").replace("{amount}", money(paymentTarget?.invoice.amount))}</DialogDescription>
+          </DialogHeader>
+          {paymentTarget?.card && <p className="rounded-md bg-secondary/60 px-3 py-2 text-sm">{(paymentTarget.card.brand || "card").toUpperCase()} ••••{paymentTarget.card.last4}</p>}
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={!!paying} onClick={() => setPaymentTarget(null)}>{t("common.cancel")}</Button>
+            <Button type="button" disabled={!!paying} onClick={() => payInvoice(paymentTarget?.invoice, paymentTarget?.card?.id)}>
+              {paying ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <CreditCard className="mr-1.5 h-4 w-4" />}{t("bill.payNow")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!addCardInvoice} onOpenChange={(open) => !open && !paying && setAddCardInvoice(null)}>
+        <DialogContent className="bg-card sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("bill.addCardForPayment")}</DialogTitle>
+            <DialogDescription>{t("bill.addCardForPaymentBody").replace("{invoice}", addCardInvoice?.invoice_no || "")}</DialogDescription>
+          </DialogHeader>
+          <CardForm note={t("card.sandboxNote")} onCardSaved={(card) => {
+            setCards((current) => [...current.filter((item) => item.id !== card.id), card]);
+            const invoice = addCardInvoice;
+            setAddCardInvoice(null);
+            if (invoice) void payInvoice(invoice, card.id);
+          }} />
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

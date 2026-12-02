@@ -289,9 +289,7 @@ STORE_PERMISSION_FLAGS = (
     "canManageOrders",
 )
 
-
 def default_store_permissions(role: str) -> dict:
-    # Staff keep the day-to-day abilities they had before the matrix existed.
     return {
         flag: flag in ("canManageInventory", "canAccessPOS", "canManageOrders")
         for flag in STORE_PERMISSION_FLAGS
@@ -11143,22 +11141,33 @@ async def list_invoices(
 async def settle_invoice_payment(
     inv: dict, amount: Optional[float], reference: str,
     transaction_id: Optional[str] = None, currency: Optional[str] = None,
+    paid_via: str = "bank_webhook", extra_fields: Optional[dict] = None,
+    expected_card_attempt: Optional[str] = None,
 ) -> dict:
     """Mark an invoice paid (idempotent); returns the stored invoice."""
     if inv.get("status") == "paid":
         return inv
     fields = {
-        "status": "paid", "paid_at": now_iso(), "paid_via": "bank_webhook",
+        "status": "paid", "paid_at": now_iso(), "paid_via": paid_via,
         "payment_reference": reference or inv.get("payment_reference", ""),
         "paid_amount": amount if amount is not None else inv.get("amount"),
     }
+    if extra_fields:
+        fields.update(extra_fields)
     if transaction_id:
         fields["bank_transaction_id"] = transaction_id
     if currency:
         fields["paid_currency"] = currency
+    selector = {"id": inv["id"], "status": {"$ne": "paid"}}
+    update = {"$set": fields}
+    if expected_card_attempt:
+        selector["card_payment_attempt_id"] = expected_card_attempt
+        update["$unset"] = {
+            "card_payment_processing": "", "card_payment_attempt_id": "", "card_payment_started_at": "",
+        }
     result = await db.invoices.update_one(
-        {"id": inv["id"], "status": {"$ne": "paid"}},
-        {"$set": fields},
+        selector,
+        update,
     )
     if result.modified_count:
         await recompute_freeze(inv["supplier_id"])
@@ -11169,6 +11178,108 @@ async def settle_invoice_payment(
         )
     return await db.invoices.find_one({"id": inv["id"]}, {"_id": 0})
 
+
+class InvoiceCardPaymentIn(BaseModel):
+    card_id: str = Field(min_length=1, max_length=100)
+
+
+async def _pay_invoice_with_saved_card(invoice_id: str, card_id: str, user: dict) -> dict:
+    if user.get("supplier_access_role") == "branch_manager":
+        raise HTTPException(403, "Platform commission invoices are available to distributor owners only.")
+    supplier_id = supplier_owner_id(user)
+    invoice = await db.invoices.find_one({"id": invoice_id, "supplier_id": supplier_id}, {"_id": 0})
+    if not invoice:
+        raise HTTPException(404, "Invoice not found.")
+    if invoice.get("status") == "paid":
+        raise HTTPException(409, "Invoice is already paid.")
+    if effective_status(invoice) not in {"pending", "overdue"}:
+        raise HTTPException(409, "Invoice is not payable in its current state.")
+
+    supplier = await db.users.find_one({"id": supplier_id}, {"_id": 0})
+    card = next((item for item in _user_cards(supplier or {}) if item.get("id") == card_id), None)
+    if not card:
+        raise HTTPException(404, "Saved payment card not found.")
+
+    attempt_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    claim = await db.invoices.update_one(
+        {"id": invoice_id, "supplier_id": supplier_id, "status": {"$ne": "paid"},
+         "$or": [
+             {"card_payment_processing": {"$ne": True}},
+             {"card_payment_started_at": {"$lt": (now - timedelta(minutes=5)).isoformat()}},
+         ]},
+        {"$set": {"card_payment_processing": True, "card_payment_attempt_id": attempt_id,
+                   "card_payment_started_at": now.isoformat()}},
+    )
+    if claim.modified_count != 1:
+        raise HTTPException(409, "Invoice payment is already being processed. Refresh and retry shortly.")
+
+    try:
+        amount = moneylib.q(invoice.get("amount"))
+        charge_reference = simulate_charge(card.get("sim_status", "ok"), float(amount))
+    except CardError as error:
+        await db.invoices.update_one(
+            {"id": invoice_id, "card_payment_attempt_id": attempt_id},
+            {"$set": {"last_card_payment_status": "declined", "last_card_payment_at": now_iso()},
+             "$unset": {"card_payment_processing": "", "card_payment_attempt_id": "", "card_payment_started_at": ""}},
+        )
+        try:
+            await log_financial_event(
+                "invoice_card_payment_failed", user, "invoice", invoice_id,
+                before={"status": invoice.get("status")}, after={"status": "unpaid"},
+                status="error", error_code="card_declined",
+            )
+        except Exception:
+            logger.exception("Could not log declined invoice card payment.")
+        raise HTTPException(402, "Card payment was declined. Choose another saved card or retry.") from error
+    except Exception as error:
+        await db.invoices.update_one(
+            {"id": invoice_id, "card_payment_attempt_id": attempt_id},
+            {"$unset": {"card_payment_processing": "", "card_payment_attempt_id": "", "card_payment_started_at": ""}},
+        )
+        logger.exception("Could not process saved-card invoice payment.")
+        raise HTTPException(503, "Payment could not be processed. Please retry.") from error
+
+    currency = str(invoice.get("currency") or "GEL").upper()
+    settled = await settle_invoice_payment(
+        invoice, moneylib.as_json(amount), charge_reference, currency=currency,
+        paid_via="saved_card",
+        extra_fields={
+            "card_charge_reference": charge_reference,
+            "paid_card_id": card.get("id"),
+            "paid_card_brand": card.get("brand", "card"),
+            "paid_card_last4": card.get("last4", ""),
+            "last_card_payment_status": "paid",
+        },
+        expected_card_attempt=attempt_id,
+    )
+    if settled.get("paid_via") != "saved_card" or settled.get("card_charge_reference") != charge_reference:
+        raise HTTPException(409, "Invoice was settled by another payment while this charge was processing.")
+    try:
+        await log_financial_event(
+            "invoice_card_payment_applied", user, "invoice", invoice_id,
+            before={"status": invoice.get("status")},
+            after={"status": "paid", "paid_via": "saved_card", "amount": moneylib.as_json(amount),
+                   "card_brand": card.get("brand", "card"), "card_last4": card.get("last4", "")},
+            status="success",
+        )
+    except Exception:
+        logger.exception("Could not log successful invoice card payment.")
+    settled["effective_status"] = effective_status(settled)
+    return {"ok": True, "invoice": settled}
+
+
+@api.post("/invoices/{iid}/pay")
+async def pay_invoice_by_saved_card(
+    iid: str,
+    body: InvoiceCardPaymentIn,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    user: dict = Depends(require_role("supplier")),
+):
+    return await _idempotent(
+        f"invoice-card-payment:{iid}", user, idempotency_key, body.model_dump(mode="json"),
+        lambda: _pay_invoice_with_saved_card(iid, body.card_id, user),
+    )
 
 def enforce_webhook_ip(request: Request) -> None:
     client_info = getattr(request, "client", None)
@@ -11442,8 +11553,9 @@ async def invoice_pdf(iid: str, user: dict = Depends(get_current_user)):
     ):
         raise HTTPException(404, "Invoice not found")
     pdf = build_invoice_pdf(_decrypt_sensitive_fields(inv))
+    filename = re.sub(r"[^A-Za-z0-9._-]+", "_", str(inv.get("invoice_no") or iid))
     return StreamingResponse(io.BytesIO(pdf), media_type="application/pdf",
-                             headers={"Content-Disposition": f'inline; filename="{inv["invoice_no"]}.pdf"'})
+                             headers={"Content-Disposition": f'attachment; filename="{filename}.pdf"'})
 
 
 @api.put("/admin/invoices/{iid}/paid")
@@ -11985,9 +12097,26 @@ async def do_auto_debit():
         sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
         if not sup or not sup.get("card_verified"):
             continue
+        attempt_id = str(uuid.uuid4())
+        claim = await db.invoices.update_one(
+            {"id": inv["id"], "status": {"$ne": "paid"},
+             "$or": [
+                 {"card_payment_processing": {"$ne": True}},
+                 {"card_payment_started_at": {"$lt": (now - timedelta(minutes=5)).isoformat()}},
+             ]},
+            {"$set": {"card_payment_processing": True, "card_payment_attempt_id": attempt_id,
+                       "card_payment_started_at": now.isoformat()}},
+        )
+        if claim.modified_count != 1:
+            continue
         try:
             ref = simulate_charge(sup.get("card_sim_status", "ok"), inv["amount"])
         except CardError:
+            await db.invoices.update_one(
+                {"id": inv["id"], "card_payment_attempt_id": attempt_id},
+                {"$set": {"last_card_payment_status": "declined", "last_card_payment_at": now_iso()},
+                 "$unset": {"card_payment_processing": "", "card_payment_attempt_id": "", "card_payment_started_at": ""}},
+            )
             await notify(
                 inv["supplier_id"],
                 f"ინვოისის №{inv['invoice_no']} ავტომატური ჩამოჭრა ვერ შესრულდა. "
@@ -11995,15 +12124,13 @@ async def do_auto_debit():
                 "billing", invoice_id=inv["id"],
             )
             continue
-        await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": "paid", "paid_at": now_iso(),
-                                                                  "payment_ref": ref, "auto_debited": True}})
-        await recompute_freeze(inv["supplier_id"])
-        await notify(
-            inv["supplier_id"],
-            f"ინვოისის №{inv['invoice_no']} თანხა (₾{inv['amount']:.2f}) შენახული ბარათიდან ავტომატურად ჩამოიჭრა.",
-            "billing", invoice_id=inv["id"],
+        settled = await settle_invoice_payment(
+            inv, inv.get("amount"), ref, currency=str(inv.get("currency") or "GEL").upper(),
+            paid_via="auto_debit", expected_card_attempt=attempt_id,
+            extra_fields={"payment_ref": ref, "auto_debited": True},
         )
-        charged.append(inv["invoice_no"])
+        if settled.get("paid_via") == "auto_debit" and settled.get("payment_ref") == ref:
+            charged.append(inv["invoice_no"])
     return charged
 
 

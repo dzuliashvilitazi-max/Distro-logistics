@@ -436,6 +436,12 @@ const en = {
   "nav.invoices": "Invoices & Billing", "nav.financials": "Financials",
   "status.paid": "Paid", "status.overdue": "Overdue",
   "bill.invoicesTitle": "Invoices & Billing", "bill.financialsTitle": "Financials & Commission Tracker",
+  "bill.loadError": "Could not load invoices.", "bill.pdfError": "Could not download this invoice PDF.",
+  "bill.payNow": "Pay now", "bill.addCardForPayment": "Add a card to pay this invoice",
+  "bill.addCardForPaymentBody": "Save a payment card to continue paying invoice {invoice}.",
+  "bill.confirmPaymentTitle": "Confirm invoice payment",
+  "bill.confirmPaymentBody": "Pay {amount} for invoice {invoice} using this saved card?",
+  "bill.paidSuccess": "Invoice paid successfully.", "bill.payError": "Could not pay this invoice.",
   "bill.subtitle": "Monthly platform commission invoices. Pay within 5 days of issue to avoid order suspension.",
   "bill.finSubtitle": "Track supplier commissions, invoices and outstanding balances.",
   "bill.invoiceNo": "Invoice", "bill.period": "Period", "bill.issued": "Issued", "bill.due": "Due",
@@ -896,6 +902,12 @@ const ka = {
   "nav.invoices": "ინვოისები და ბილინგი", "nav.financials": "ფინანსები",
   "status.paid": "გადახდილი", "status.overdue": "ვადაგადაცილებული",
   "bill.invoicesTitle": "ინვოისები და ბილინგი", "bill.financialsTitle": "ფინანსები და საკომისიოს კონტროლი",
+  "bill.loadError": "ინვოისების ჩატვირთვა ვერ მოხერხდა.", "bill.pdfError": "ინვოისის PDF ვერ ჩამოიტვირთა.",
+  "bill.payNow": "გადახდა", "bill.addCardForPayment": "ინვოისის გადასახდელად დაამატეთ ბარათი",
+  "bill.addCardForPaymentBody": "შეინახეთ ბარათი და გადახდა ავტომატურად გაგრძელდება ინვოისზე {invoice}.",
+  "bill.confirmPaymentTitle": "ინვოისის გადახდის დადასტურება",
+  "bill.confirmPaymentBody": "გადაიხადოთ {amount} ინვოისზე {invoice} ამ შენახული ბარათით?",
+  "bill.paidSuccess": "ინვოისი წარმატებით გადაიხადა.", "bill.payError": "ინვოისის გადახდა ვერ მოხერხდა.",
   "bill.subtitle": "ყოველთვიური საკომისიოს ინვოისები. გადაიხადეთ გაცემიდან 5 დღეში შეკვეთების შეჩერების თავიდან ასაცილებლად.",
   "bill.finSubtitle": "აკონტროლეთ მომწოდებლების საკომისიო, ინვოისები და დავალიანება.",
   "bill.invoiceNo": "ინვოისი", "bill.period": "პერიოდი", "bill.issued": "გაცემა", "bill.due": "ვადა",
@@ -1356,6 +1368,12 @@ const ru = {
   "nav.invoices": "Счета и биллинг", "nav.financials": "Финансы",
   "status.paid": "Оплачено", "status.overdue": "Просрочено",
   "bill.invoicesTitle": "Счета и биллинг", "bill.financialsTitle": "Финансы и контроль комиссий",
+  "bill.loadError": "Не удалось загрузить счета.", "bill.pdfError": "Не удалось скачать PDF счёта.",
+  "bill.payNow": "Оплатить", "bill.addCardForPayment": "Добавить карту для оплаты счёта",
+  "bill.addCardForPaymentBody": "Сохраните карту, чтобы продолжить оплату счёта {invoice}.",
+  "bill.confirmPaymentTitle": "Подтвердить оплату счёта",
+  "bill.confirmPaymentBody": "Оплатить {amount} по счёту {invoice} этой сохранённой картой?",
+  "bill.paidSuccess": "Счёт успешно оплачен.", "bill.payError": "Не удалось оплатить счёт.",
   "bill.subtitle": "Ежемесячные счета комиссии платформы. Оплатите в течение 5 дней, чтобы избежать блокировки заказов.",
   "bill.finSubtitle": "Отслеживайте комиссии поставщиков, счета и задолженности.",
   "bill.invoiceNo": "Счёт", "bill.period": "Период", "bill.issued": "Выставлен", "bill.due": "Срок",
@@ -1459,17 +1477,21 @@ Object.assign(ka, { 'common.showMore': 'მეტის ჩვენება' }
 Object.assign(en, { 'waybill.selectDriver': 'Select driver (autofills details)', 'waybill.manualDriver': 'Enter manually' });
 Object.assign(en, {
   'bill.exportXlsx': 'Export Excel', 'bill.exportError': 'Could not export the report.',
-  'bill.filter.all': 'All', 'bill.filter.overdue': 'Overdue', 'bill.filter.unpaid': 'Unpaid', 'bill.filter.paid': 'Paid',
+  'bill.filter.all': 'All', 'bill.filter.pending': 'Pending', 'bill.filter.overdue': 'Overdue', 'bill.filter.unpaid': 'Unpaid', 'bill.filter.paid': 'Paid',
   'bill.rulesTitle': 'Auto-blocking & reminders', 'bill.rulesSaved': 'Billing rules saved.',
   'bill.rulesHint': 'Leave limit and days at 0 to block on any overdue invoice. Otherwise accounts are blocked when overdue balance exceeds the limit or an invoice is overdue for the set days.',
   'bill.ruleLimit': 'Overdue balance limit (₾)', 'bill.ruleDays': 'Max days overdue', 'bill.ruleReminder': 'Remind days before due',
 });
 Object.assign(ka, {
   'bill.exportXlsx': 'Excel-ში ექსპორტი', 'bill.exportError': 'ანგარიშის ექსპორტი ვერ მოხერხდა.',
-  'bill.filter.all': 'ყველა', 'bill.filter.overdue': 'ვადაგადაცილებული', 'bill.filter.unpaid': 'გადაუხდელი', 'bill.filter.paid': 'გადახდილი',
+  'bill.filter.all': 'ყველა', 'bill.filter.pending': 'მოლოდინში', 'bill.filter.overdue': 'ვადაგადაცილებული', 'bill.filter.unpaid': 'გადაუხდელი', 'bill.filter.paid': 'გადახდილი',
   'bill.rulesTitle': 'ავტომატური დაბლოკვა და შეხსენებები', 'bill.rulesSaved': 'ბილინგის წესები შენახულია.',
   'bill.rulesHint': 'თუ ლიმიტი და დღეები 0-ია, დაიბლოკება ნებისმიერი ვადაგადაცილებული ინვოისისას. სხვა შემთხვევაში — როცა დავალიანება ლიმიტს აჭარბებს ან ინვოისი მითითებულ დღეებზე მეტია ვადაგადაცილებული.',
   'bill.ruleLimit': 'ვადაგადაცილებული დავალიანების ლიმიტი (₾)', 'bill.ruleDays': 'ვადაგადაცილების მაქს. დღეები', 'bill.ruleReminder': 'შეხსენება ვადამდე (დღე)',
+});
+Object.assign(ru, {
+  'bill.filter.all': 'Все', 'bill.filter.pending': 'Ожидает оплаты',
+  'bill.filter.overdue': 'Просрочен', 'bill.filter.unpaid': 'Не оплачен', 'bill.filter.paid': 'Оплачен',
 });
 Object.assign(ka, { 'waybill.selectDriver': 'აირჩიეთ მძღოლი (ავტომატურად შეივსება)', 'waybill.manualDriver': 'ხელით შეყვანა' });
 Object.assign(en, {

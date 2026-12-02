@@ -9,7 +9,7 @@ import { toast } from "sonner";
 
 const EMPTY = { number: "", exp: "", cvc: "" };
 
-export function CardForm({ note }) {
+export function CardForm({ note, onCardSaved }) {
   const { user, refreshUser } = useAuth();
   const { t } = useI18n();
   const [cards, setCards] = useState([]);
@@ -33,10 +33,11 @@ export function CardForm({ note }) {
     try {
       const { data } = await api.post("/payments/cards", form);
       setCards(data.cards || []);
-      await refreshUser();
+      try { await refreshUser(); } catch { /* Card persistence already succeeded; the callback must still run. */ }
       setForm({ ...EMPTY, name: form.name });
       setAdding(false);
       toast.success(t("card.saved"));
+      onCardSaved?.(data.card);
     } catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
     finally { setBusy(false); }
   };
