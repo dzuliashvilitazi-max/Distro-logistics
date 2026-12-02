@@ -36,8 +36,8 @@ export default function PrivacyPolicy() {
         <S title="3. How We Use Your Information">
           <p>We use your information to operate the marketplace: to facilitate orders between retailers and suppliers, process payments and commission billing, generate invoices, send notifications and reminders, provide support, prevent fraud, and comply with legal obligations.</p>
         </S>
-        <S title="4. Commission Billing & Auto-Debit Data">
-          <p>For suppliers we maintain a commission ledger, monthly invoices and payout records. Where you have authorized auto-debit, we use your saved payment token to collect outstanding commission balances on their due date. Invoice, payment and auto-debit events are logged for accounting and legal purposes.</p>
+        <S title="4. Commission Billing Data">
+          <p>For distributors we maintain a commission ledger, monthly invoices and payment records. Saved payment details are used only when you initiate and confirm a payment. Invoice and payment events are logged for accounting and legal purposes.</p>
         </S>
         <S title="5. Data Sharing">
           <p>Order-related information is shared between the transacting retailer and supplier as needed to fulfil an order (e.g. business name, tax ID, delivery address). We share data with payment processors strictly to process payments, and with authorities where required by law. We do not sell your personal data.</p>

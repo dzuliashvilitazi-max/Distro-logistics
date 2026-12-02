@@ -23,7 +23,7 @@ Keep the encryption key stable and backed up independently of the database. The 
 
 ## Field Encryption
 
-The API encrypts IBANs before storing supplier profiles, historical order bank snapshots, invoice issuer details, settings, and platform split snapshots. Saved-card last four digits and expiration metadata are encrypted as well. Values are decrypted only for authenticated profile/admin views, invoice PDF/email, and payment workflows that require them. Startup performs an idempotent migration of legacy plaintext fields when `FIELD_ENCRYPTION_KEY` is configured. Back up the database before deploying this migration and verify the encrypted fields before removing old backups under the organization's retention policy.
+The API encrypts IBANs before storing user profiles, historical order bank snapshots, invoice issuer details, settings, and legacy platform split snapshots. Saved-card last four digits and expiration metadata are encrypted as well. Values are decrypted only for authenticated profile/admin views, invoice PDF/email, and payment workflows that require them. Startup performs an idempotent migration of legacy plaintext fields when `FIELD_ENCRYPTION_KEY` is configured. Back up the database before deploying this migration and verify the encrypted fields before removing old backups under the organization's retention policy.
 
 Payment-card PAN and CVC are not persisted by the application. Sandbox tokens are removed from saved-card documents; production card payments should use provider-hosted tokenization.
 

@@ -209,6 +209,7 @@ def test_registration_adds_admin_to_new_account_contacts(monkeypatch):
             "role": "retailer",
             "phone": "+995555000006",
             "identification_number": "12345678901",
+            "iban": "GE29NB0000000101904917",
             "vat_registered": False,
             "accept_terms": True,
         })

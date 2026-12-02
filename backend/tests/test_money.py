@@ -31,7 +31,8 @@ def test_invalid_amounts_raise(bad):
 def test_order_fee_precedence_and_external():
     assert money.order_fee({"total": 100, "commission_amount": 7, "service_fee": 5}) == Decimal("7.00")
     assert money.order_fee({"total": 100, "service_fee": 5}) == Decimal("5.00")
-    assert money.order_fee({"total": 100.10}) == Decimal("5.01")
+    assert money.order_fee({"total": 100.10}) == Decimal("3.00")
+    assert money.order_fee({"total": 100, "fee_value": 7.5}) == Decimal("7.50")
     assert money.order_fee({"total": 100, "service_fee": 5, "external_order": True}) == Decimal("0.00")
     assert money.order_fee({"total": 100, "service_fee": 5, "source": "external"}) == Decimal("0.00")
 

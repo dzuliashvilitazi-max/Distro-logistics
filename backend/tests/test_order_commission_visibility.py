@@ -19,9 +19,10 @@ def test_store_view_has_no_commission_fields():
     assert view["total"] == 8.0
 
 
-def test_distributor_breakdown():
+def test_distributor_breakdown_shows_separate_commission_not_payout():
     breakdown = server.commission_breakdown(ORDER)
-    assert (breakdown["base_amount"], breakdown["commission"], breakdown["distributor_net"]) == (8.0, 0.24, 7.76)
+    assert (breakdown["base_amount"], breakdown["commission"]) == (8.0, 0.24)
+    assert "distributor_net" not in breakdown
 
 
 def test_invoice_pdf_renders_with_discounts():

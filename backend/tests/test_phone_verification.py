@@ -48,6 +48,7 @@ def _registration_payload(email, **overrides):
         "business_name": "Email Verified Store",
         "role": "retailer",
         "identification_number": "12345678901",
+        "iban": "GE29NB0000000101904917",
         "vat_registered": False,
         "accept_terms": True,
         **overrides,
@@ -89,3 +90,19 @@ def test_registration_with_optional_phone_does_not_require_phone_verification(au
     assert response.status_code == 200, response.text
     assert database.users.rows[0]["phone"] == "+995555112233"
     assert issued_emails == ["with-phone@example.com"]
+
+
+@pytest.mark.parametrize("role", ["retailer", "supplier"])
+@pytest.mark.parametrize("iban", [None, "GE29NB0000000101904918"])
+def test_registration_rejects_missing_or_invalid_iban(auth_client, role, iban):
+    client, database, _issued_emails = auth_client
+    payload = _registration_payload(f"{role}-{iban is not None}@example.com", role=role)
+    if iban is None:
+        payload.pop("iban")
+    else:
+        payload["iban"] = iban
+
+    response = client.post("/api/auth/register", json=payload)
+
+    assert response.status_code == 422
+    assert database.users.rows == []

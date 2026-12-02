@@ -78,7 +78,9 @@ class TestAuth:
         r_email = f"TEST_ret_{suffix}@distro.com"
         r = requests.post(f"{API}/auth/register", json={
             "email": r_email, "password": "Password@123", "name": "T Ret", "role": "retailer",
-            "business_name": "TEST Retailer Co", "address": "1 Test Rd"
+            "business_name": "TEST Retailer Co", "address": "1 Test Rd",
+            "identification_number": "123456789", "vat_registered": False, "accept_terms": True,
+            "iban": "GE29NB0000000101904917",
         })
         assert r.status_code == 200
         assert r.json()["user"]["status"] == "active"
@@ -86,14 +88,18 @@ class TestAuth:
         s_email = f"TEST_sup_{suffix}@distro.com"
         r2 = requests.post(f"{API}/auth/register", json={
             "email": s_email, "password": "Password@123", "name": "T Sup", "role": "supplier",
-            "business_name": "TEST Supplier Co", "address": "2 Test Rd"
+            "business_name": "TEST Supplier Co", "address": "2 Test Rd",
+            "identification_number": "123456789", "vat_registered": False, "accept_terms": True,
+            "iban": "GE29NB0000000101904917",
         })
         assert r2.status_code == 200
         assert r2.json()["user"]["status"] == "pending"
 
     def test_register_duplicate(self):
         r = requests.post(f"{API}/auth/register", json={
-            "email": RETAILER[0], "password": "Password@123", "name": "x", "role": "retailer"
+            "email": RETAILER[0], "password": "Password@123", "name": "x", "role": "retailer",
+            "identification_number": "123456789", "vat_registered": False, "accept_terms": True,
+            "iban": "GE29NB0000000101904917",
         })
         assert r.status_code == 400
 

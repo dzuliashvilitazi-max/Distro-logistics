@@ -56,7 +56,7 @@ from invoices import build_invoice_pdf
 from invoices import build_order_invoice_pdf
 from logos import LogoError, process_upload, save_logo, delete_logo, logo_bytes
 from migrations import migrate_product_media, migrate_store_branches, migrate_store_finance, migrate_supplier_warehouses
-from payments import validate_card, gen_token, simulate_hold, simulate_charge, CardError
+from payments import validate_card, gen_token, simulate_hold, CardError
 from waybills import build_waybill_html
 import web_push
 import sms_service
@@ -567,13 +567,9 @@ class RegisterIn(BaseModel):
     business_sectors: List[str] = Field(default_factory=list)  # supplier: served business sectors
     establishment_type: Optional[str] = ""  # retailer only
     establishment_type_other: Optional[str] = ""
-    # retailer card (store masked only)
-    card_name: Optional[str] = ""
-    card_number: Optional[str] = ""
-    card_expiry: Optional[str] = ""
-    # supplier banking
+    # bank name is optional; the account number is mandatory for every new account.
     bank_name: Optional[str] = ""
-    iban: Optional[str] = ""
+    iban: str
     accept_terms: bool = False
     vat_registered: bool  # VAT payer (mandatory choice)
 
@@ -598,6 +594,11 @@ class RegisterIn(BaseModel):
             if not v.isdigit() or len(v) not in [9, 11]:
                 raise ValueError('საიდენტიფიკაციო ან პირადი ნომერი უნდა შედგებოდეს ზუსტად 9 ან 11 ციფრისგან!')
             return v
+
+    @field_validator("iban")
+    @classmethod
+    def validate_registration_iban(cls, value: str) -> str:
+        return _validate_iban(value)
 class StaffFirstPasswordIn(BaseModel):
     email: EmailStr
     temporary_password: str = Field(min_length=8, max_length=100)
@@ -822,7 +823,7 @@ class OrderIn(BaseModel):
     delivery_address: str
     notes: Optional[str] = ""
     delivery_window: Optional[str] = ""
-    payment_method: Optional[str] = "cash"  # cash | card | consignment | bank_transfer
+    payment_method: Optional[str] = "cash"  # cash | consignment | bank_transfer; TBC/BOG use hosted checkout endpoints
     branch_id: Optional[str] = Field(default=None, max_length=100)
     card_id: Optional[str] = Field(default=None, max_length=64)
 
@@ -1207,6 +1208,11 @@ class ProfileIn(BaseModel):
     def validate_single_city(cls, v):
         return None if v is None else ((_validate_cities(v, allow_all=False) or [""])[0] if v else "")
 
+    @field_validator("iban")
+    @classmethod
+    def validate_profile_iban(cls, value):
+        return None if value is None else _validate_iban(value)
+
 class CommissionIn(BaseModel):
     enabled: bool = True
     customCommissionType: Optional[str] = None   # percent | fixed
@@ -1216,7 +1222,7 @@ class CommissionIn(BaseModel):
 
 class SettingsIn(BaseModel):
     fee_type: str = "percent"       # percent | fixed
-    fee_value: float = 5.0          # percent (%) or fixed amount (₾)
+    fee_value: Optional[float] = Field(default=None, ge=0, le=100)
     fee_payer: str = "supplier"     # supplier | retailer | split
     issuer_name: Optional[str] = None
     issuer_tax_id: Optional[str] = None
@@ -1227,7 +1233,6 @@ class SettingsIn(BaseModel):
     payment_provider: Optional[str] = None          # tbc | bog | stripe
     payment_client_id: Optional[str] = Field(default=None, max_length=200)
     payment_secret: Optional[str] = Field(default=None, max_length=500)  # write-only; blank keeps the stored secret
-    payment_split_enabled: Optional[bool] = None
 
 PLATFORM_FEE_PERCENT = 3.0
 SECRET_SETTING_FIELDS = ("payment_secret_enc",)
@@ -1255,12 +1260,14 @@ def decrypt_secret(token: str) -> str:
 def public_settings(s: dict, include_sensitive: bool = False) -> dict:
     """Settings safe to return to clients: the gateway secret is never exposed."""
     out = {k: v for k, v in s.items() if k not in SECRET_SETTING_FIELDS}
+    out.pop("payment_split_enabled", None)
     if not include_sensitive:
         out.pop("issuer_iban", None)
+        out.pop("fee_history", None)
+        out.pop("fee_rate_source", None)
     out["payment_secret_set"] = bool(s.get("payment_secret_enc"))
     out.setdefault("payment_provider", "tbc")
     out.setdefault("payment_client_id", "")
-    out["payment_split_enabled"] = bool(s.get("payment_split_enabled"))
     return out
 
 
@@ -1280,7 +1287,8 @@ def is_external_order(o: dict) -> bool:
 
 
 COMMISSION_ORDER_FIELDS = (
-    "service_fee", "fee_payer", "fee_type", "fee_value", "fee_source", "commission_amount",
+    "service_fee", "fee_payer", "fee_type", "fee_value", "fee_source", "commission_rate",
+    "commission_gross_amount", "commission_amount",
     "commission_status", "commission_settled", "supplier_payout", "platform_split",
 )
 
@@ -1297,21 +1305,11 @@ def commission_breakdown(order: dict) -> dict:
     return {
         "base_amount": moneylib.as_json(base),
         "commission": moneylib.as_json(fee),
-        "distributor_net": moneylib.as_json(base - fee),
         "fee_type": order.get("fee_type"),
         "fee_value": order.get("fee_value"),
         "fee_payer": order.get("fee_payer"),
     }
 
-
-def compute_platform_split(amount, settings: dict, source: str = "app") -> Optional[dict]:
-    if source != "app" or not settings.get("payment_split_enabled"):
-        return None
-    platform_amount = moneylib.percent_of(amount, PLATFORM_FEE_PERCENT)
-    split = {"percent": PLATFORM_FEE_PERCENT, "platform_amount": moneylib.as_json(platform_amount),
-             "supplier_amount": moneylib.as_json(moneylib.q(amount) - platform_amount),
-             "platform_iban": settings.get("issuer_iban", "")}
-    return _encrypt_sensitive_fields({"platform_split": split})["platform_split"]
 
 class CategoryIn(BaseModel):
     name: str
@@ -1337,19 +1335,49 @@ def _validate_bank_name(value) -> str:
 
 def _validate_iban(value) -> str:
     v = re.sub(r"\s+", "", value or "").upper()
-    if v and not re.fullmatch(r"GE\d{2}[A-Z]{2}\d{16}", v):
-        raise HTTPException(422, "IBAN უნდა იყოს ფორმატით GE00XX0000000000000000 (22 სიმბოლო)")
+    if not v:
+        raise HTTPException(422, "IBAN სავალდებულოა.")
+    if not re.fullmatch(r"[A-Z0-9]+", v) or not v.startswith("GE"):
+        raise HTTPException(422, "ანგარიშის ნომერი არ შეესაბამება საქართველოს IBAN-ის ფორმატს.")
+    if len(v) != 22 or not re.fullmatch(r"GE\d{2}[A-Z]{2}\d{16}", v):
+        raise HTTPException(422, "ანგარიშის ნომერი არ შეესაბამება საქართველოს IBAN-ის ფორმატს.")
+    rearranged = v[4:] + v[:4]
+    remainder = 0
+    for character in rearranged:
+        expanded = str(ord(character) - 55) if character.isalpha() else character
+        for digit in expanded:
+            remainder = (remainder * 10 + int(digit)) % 97
+    if remainder != 1:
+        raise HTTPException(422, "შეყვანილი IBAN არასწორია. შეამოწმეთ ანგარიშის ნომერი და სცადეთ ხელახლა.")
     return v
 
 async def get_settings() -> dict:
     s = await db.settings.find_one({"id": "platform"}, {"_id": 0})
     if not s:
-        s = {"id": "platform", "fee_type": "percent", "fee_value": 5.0, "fee_payer": "supplier"}
+        s = {"id": "platform", "fee_type": "percent", "fee_value": PLATFORM_FEE_PERCENT,
+             "fee_payer": "supplier", "fee_rate_source": "default", "fee_history": []}
         await db.settings.insert_one(dict(s))
     changed = {}
+    try:
+        configured_rate = float(s.get("fee_value"))
+        rate_is_valid = 0 <= configured_rate <= 100 and s.get("fee_type") == "percent"
+    except (TypeError, ValueError):
+        configured_rate, rate_is_valid = PLATFORM_FEE_PERCENT, False
+    if not rate_is_valid:
+        s.update(fee_type="percent", fee_value=PLATFORM_FEE_PERCENT, fee_rate_source="default")
+        changed.update(fee_type="percent", fee_value=PLATFORM_FEE_PERCENT, fee_rate_source="default")
+    else:
+        legacy_source = "default" if configured_rate == PLATFORM_FEE_PERCENT else "admin"
+        s["fee_rate_source"] = s.get("fee_rate_source") or legacy_source
+        changed["fee_rate_source"] = s["fee_rate_source"]
+    s["fee_payer"] = "supplier"
+    changed["fee_payer"] = "supplier"
+    if not isinstance(s.get("fee_history"), list):
+        s["fee_history"] = []
+        changed["fee_history"] = []
     for k, v in {"issuer_name": "Distro Logistics LLC", "issuer_tax_id": "400123456",
                  "issuer_iban": "GE00DL0000000000001234"}.items():
-        if not s.get(k):
+        if s.get(k) != v:
             s[k] = v
             changed[k] = v
         stored_value = _encrypt_sensitive_fields({"issuer_iban": s[k]})["issuer_iban"] if k == "issuer_iban" else s[k]
@@ -1367,20 +1395,17 @@ def compute_fee(total: float, s: dict) -> float:
 
 
 def resolve_commission(settings: dict, store: Optional[dict], supplier: Optional[dict]) -> dict:
-    """Platform defaults, overridden by the store's custom commission, then the supplier's."""
-    resolved = {k: settings[k] for k in ("fee_type", "fee_value", "fee_payer")}
-    resolved["fee_source"] = "platform"
-    for source, party in (("store", store), ("supplier", supplier)):
-        if party and party.get("customCommissionType") in ("percent", "fixed") \
-                and party.get("customCommissionValue") is not None:
-            resolved.update(fee_type=party["customCommissionType"],
-                            fee_value=float(party["customCommissionValue"]), fee_source=source)
-            break
-    for party in (store, supplier):
-        if party and party.get("commissionPayer") in ("supplier", "retailer", "split"):
-            resolved["fee_payer"] = party["commissionPayer"]
-            break
-    return resolved
+    """Apply the fixed platform commission to the distributor, never the retailer."""
+    try:
+        rate = float(settings.get("fee_value", PLATFORM_FEE_PERCENT))
+        if not 0 <= rate <= 100 or settings.get("fee_type", "percent") != "percent":
+            rate = PLATFORM_FEE_PERCENT
+    except (TypeError, ValueError):
+        rate = PLATFORM_FEE_PERCENT
+    return {
+        "fee_type": "percent", "fee_value": rate,
+        "fee_payer": "supplier", "fee_source": "platform",
+    }
 
 
 PRODUCT_LINK_TYPES = {"product_offer", "promo", "promo_expiring"}
@@ -1620,11 +1645,8 @@ async def register(body: RegisterIn, request: Request):
         "category_ids": category_ids,
         "business_sectors": body.business_sectors if body.role == "supplier" else [],
         "servedSectors": body.business_sectors if body.role == "supplier" else [],
-        "card_name": body.card_name or "" if body.role != "supplier" else "",
-        "card_last4": mask_card(body.card_number) if body.role != "supplier" else "",
-        "card_expiry": body.card_expiry or "" if body.role != "supplier" else "",
-        "bank_name": _validate_bank_name(body.bank_name) if body.role == "supplier" else "",
-        "iban": _validate_iban(body.iban) if body.role == "supplier" else "",
+        "bank_name": _validate_bank_name(body.bank_name) if body.bank_name else "",
+        "iban": _validate_iban(body.iban),
         "vat_registered": body.vat_registered,
         "status": "pending" if body.role == "supplier" else "active",
         "email_verified": False,
@@ -4221,6 +4243,8 @@ def schedule_whatsapp_alert(order: dict, store_user: dict, supplier: Optional[di
 async def create_order(body: OrderIn, user: dict = Depends(require_store_permission("canManageOrders"))):
     if body.payment_method in {"tbc", "bog"}:
         raise HTTPException(400, "Use the selected bank checkout endpoint for bank card payments.")
+    if body.payment_method in {"online", "card"}:
+        raise HTTPException(400, "Use the hosted TBC or BOG checkout endpoint for card payments.")
     supplier_ids = {i.supplier_id for i in body.items}
     owner_id = store_owner_id(user)
     await require_approved_distributor_connections(owner_id, supplier_ids)
@@ -4256,7 +4280,6 @@ async def create_order(body: OrderIn, user: dict = Depends(require_store_permiss
         names = ", ".join(f.get("business_name", "supplier") for f in frozen)
         raise HTTPException(403, f"Cannot place order: {names} is temporarily frozen due to overdue commission billing.")
     settings = await get_settings()
-    online = body.payment_method == "online"
     branch_id = await resolve_store_branch(user, body.branch_id)
     delivery_address, route_coordinates, store_city = await _store_branch_delivery_location(user, branch_id)
     grand_total_decimal = moneylib.total_sum(
@@ -4296,20 +4319,11 @@ async def create_order(body: OrderIn, user: dict = Depends(require_store_permiss
                     409,
                     f"Order exceeds the available credit limit for {terms.get('retailer_name', 'this store')}.",
                 )
-    charge_id = None
     bank_transfer = body.payment_method == "bank_transfer"
     if bank_transfer:
         await require_suppliers_with_iban(supplier_ids)
-    if online:
-        await require_suppliers_with_iban(supplier_ids)
-        saved_cards = _user_cards(user)
-        if not saved_cards:
-            raise HTTPException(400, "Add a verified payment card before paying online.")
-        chosen = next((c for c in saved_cards if c["id"] == body.card_id), None) if body.card_id else saved_cards[0]
-        if not chosen:
-            raise HTTPException(400, "Selected card was not found.")
     checkout_id = str(uuid.uuid4())
-    # Everything that can reject the checkout runs before the card is charged.
+    # Validate all distributors and stock before creating any order documents.
     suppliers_by_id = {}
     for sid in supplier_ids:
         supplier = await db.users.find_one({"id": sid})
@@ -4332,12 +4346,6 @@ async def create_order(body: OrderIn, user: dict = Depends(require_store_permiss
         sale_source="app", reference=checkout_id,
         out_of_stock_detail="Regional warehouse stock changed. Refresh availability and try again.",
     )
-    if online:
-        try:
-            charge_id = simulate_charge(chosen.get("sim_status", "ok"), grand_total)
-        except CardError as e:
-            await restore_inventory(reserved)
-            raise HTTPException(402, f"Payment failed: {e}")
     created = []
     try:
       for sid in supplier_ids:
@@ -4362,6 +4370,7 @@ async def create_order(body: OrderIn, user: dict = Depends(require_store_permiss
             "bank_account_snapshot": bank_account_snapshot(supplier),
             "items": [i.model_dump() for i in items], "total": total,
             "service_fee": fee, "fee_payer": payer, "fee_type": commission["fee_type"], "fee_value": commission["fee_value"],
+            "commission_rate": commission["fee_value"], "commission_gross_amount": fee,
             "fee_source": commission["fee_source"],
             "status": "Pending Payment" if bank_transfer else "Pending", "delivery_address": delivery_address,
             "route_coordinates": route_coordinates, "route_address": delivery_address,
@@ -4370,45 +4379,17 @@ async def create_order(body: OrderIn, user: dict = Depends(require_store_permiss
             "notes": body.notes or "", "delivery_window": body.delivery_window or "",
             "payment_method": body.payment_method or "cash",
             "payment_reference": transfer_reference,
-            "payment_state": "pending_payment" if bank_transfer else ("paid" if online else "unpaid"),
-            "amount_paid": total if online else 0,
-            "paymentStatus": "PAID" if online else "UNPAID", "paidAmount": total if online else 0.0,
-            "totalAmount": total, "balance": 0.0 if online else total,
-            "payment_entries": ([{
-                "id": f"checkout-{oid}",
-                "amount": total,
-                "method": "card",
-                "reference": charge_id or "",
-                "note": "Paid at checkout",
-                "recorded_by": "system",
-                "recorded_at": now_iso(),
-                "automatic": True,
-            }] if online else []),
+            "payment_state": "pending_payment" if bank_transfer else "unpaid",
+            "amount_paid": 0,
+            "paymentStatus": "UNPAID", "paidAmount": 0.0,
+            "totalAmount": total, "balance": total,
+            "payment_entries": [],
             "timeline": [{"status": "Pending Payment" if bank_transfer else "Pending", "at": now_iso()}],
             "created_at": now_iso(), "updated_at": now_iso(),
         }
-        if online:
-            payout = moneylib.as_json(moneylib.q(moneylib.dec(total) - moneylib.dec(fee)))
-            order.update({"paid_at_checkout": True, "commission_settled": True, "commission_amount": fee,
-                          "supplier_payout": payout, "payment_ref": charge_id})
-            await db.payouts.insert_one({
-                "id": str(uuid.uuid4()), "order_id": oid, "order_no": order["order_no"],
-                "supplier_id": sid, "supplier_name": order["supplier_name"],
-                "retailer_name": user["business_name"], "order_total": total, "commission": fee,
-                "supplier_payout": payout, "currency": "GEL", "method": "checkout_card",
-                "checkout_id": checkout_id, "bank_account_snapshot": order["bank_account_snapshot"],
-                "status": "settled", "created_at": now_iso(),
-            })
         await db.orders.insert_one(dict(order))
         schedule_whatsapp_alert(order, user, supplier)
-        if online:
-            await notify(
-                sid,
-                f"მოგივიდა ახალი გადახდილი შეკვეთა №{order['order_no']} — {user['business_name']}, "
-                f"ჯამი: ₾{total:.2f}; საკომისიოს შემდეგ ჩასარიცხი თანხა: ₾{order['supplier_payout']:.2f}.",
-                "order", order_id=oid,
-            )
-        elif bank_transfer:
+        if bank_transfer:
             await notify(
                 sid,
                 f"მოგივიდა ინვოისით შეკვეთა №{order['order_no']} — {user['business_name']}, ჯამი: ₾{total:.2f}. "
@@ -4425,13 +4406,8 @@ async def create_order(body: OrderIn, user: dict = Depends(require_store_permiss
         await restore_inventory(reserved)
         await db.orders.delete_many({"checkout_id": checkout_id})
         await db.payouts.delete_many({"checkout_id": checkout_id})
-        if charge_id:
-            await log_financial_event(
-                "checkout_failed_refund_required", user, "checkout", checkout_id,
-                status="error", charge_id=charge_id, amount=grand_total,
-            )
         raise
-    return {"checkout_id": checkout_id, "orders": created, "paid": online, "charged": grand_total if online else 0}
+    return {"checkout_id": checkout_id, "orders": created, "paid": False, "charged": 0}
 
 
 def _bank_terminal_status(status: str) -> str:
@@ -4502,14 +4478,52 @@ async def _apply_bank_payment_result(payment: dict, provider_payment: dict) -> s
         return "Pending"
     final_status = payment["final_status"]
 
-    orders = await db.orders.find({"id": {"$in": payment["order_ids"]}}, {"_id": 0}).to_list(100)
-    if final_status == "Succeeded":
+    is_invoice_payment = bool(payment.get("invoice_id"))
+    if is_invoice_payment:
+        invoice = await db.invoices.find_one({
+            "id": payment["invoice_id"], "supplier_id": payment["supplier_id"],
+        }, {"_id": 0})
+        if not invoice:
+            raise HTTPException(404, "Invoice not found for this payment.")
+        if final_status == "Succeeded":
+            settled = await settle_invoice_payment(
+                invoice, payment["amount"], invoice.get("payment_reference") or pay_id,
+                transaction_id=pay_id, currency="GEL",
+                paid_via=f"{gateway}_checkout",
+                extra_fields={"bank_payment_id": payment["id"], "payment_method": gateway},
+                expected_invoice_payment=payment["id"],
+            )
+            if settled.get("bank_payment_id") != payment["id"]:
+                await db.bank_payments.update_one({"id": payment["id"]}, {"$set": {
+                    "status": "Rejected", "updated_at": now_iso(),
+                }})
+                raise HTTPException(409, "Invoice was settled by another payment attempt.")
+            try:
+                await log_financial_event(
+                    "invoice_bank_payment_applied", {"id": "system", "name": "Bank checkout"},
+                    "invoice", invoice["id"],
+                    before={"status": invoice.get("status")},
+                    after={"status": "paid", "paid_via": f"{gateway}_checkout",
+                           "amount": payment["amount"], "currency": payment.get("currency", "GEL"),
+                           "payment_id": payment["id"]},
+                    status="success",
+                )
+            except Exception:
+                logger.exception("Could not log confirmed bank invoice payment.")
+        else:
+            await db.invoices.update_one(
+                {"id": invoice["id"], "invoice_payment_id": payment["id"]},
+                {"$unset": {"invoice_payment_processing": "", "invoice_payment_id": "", "invoice_payment_started_at": ""}},
+            )
+        orders = []
+    else:
+        orders = await db.orders.find({"id": {"$in": payment.get("order_ids", [])}}, {"_id": 0}).to_list(100)
+
+    if final_status == "Succeeded" and not is_invoice_payment:
         for order in orders:
             if is_external_order(order):
                 continue
             order_total = moneylib.q(order.get("total"))
-            fee = moneylib.q(order.get("service_fee"))
-            payout = moneylib.q(order_total - fee)
             old_paid = min(moneylib.amount_or_zero(order.get("amount_paid")), order_total)
             new_payment = moneylib.q(max(moneylib.ZERO, order_total - old_paid))
             entries = list(order.get("payment_entries", []))
@@ -4526,22 +4540,12 @@ async def _apply_bank_payment_result(payment: dict, provider_payment: dict) -> s
                     "automatic": True,
                 })
             await db.orders.update_one({"id": order["id"]}, {"$set": {
-                "payment_status": "Succeeded", "paid_at_checkout": True, "commission_settled": True,
-                "commission_amount": moneylib.as_json(fee), "supplier_payout": moneylib.as_json(payout), "payment_ref": pay_id,
+                "payment_status": "Succeeded", "paid_at_checkout": True, "payment_ref": pay_id,
                 "amount_paid": moneylib.as_json(order_total), "payment_entries": entries,
                 "paymentStatus": "PAID", "paidAmount": moneylib.as_json(order_total),
                 "totalAmount": moneylib.as_json(order_total), "balance": moneylib.as_json(moneylib.ZERO),
                 "updated_at": now_iso(),
             }})
-            payout_id = f"{gateway}_{order['id']}"
-            await db.payouts.update_one({"id": payout_id}, {"$setOnInsert": {
-                "id": payout_id, "order_id": order["id"], "order_no": order["order_no"],
-                "supplier_id": order["supplier_id"], "supplier_name": order["supplier_name"],
-                "retailer_name": order["retailer_name"], "order_total": moneylib.as_json(order_total),
-                "commission": moneylib.as_json(fee), "supplier_payout": moneylib.as_json(payout), "currency": "GEL",
-                "method": f"{gateway}_checkout", "status": "settled", "created_at": now_iso(),
-                "checkout_id": payment["id"], "bank_account_snapshot": order.get("bank_account_snapshot"),
-            }}, upsert=True)
             await notify(
                 order["supplier_id"],
                 f"მოგივიდა ახალი გადახდილი შეკვეთა №{order['order_no']} — "
@@ -4549,7 +4553,7 @@ async def _apply_bank_payment_result(payment: dict, provider_payment: dict) -> s
                 "order", order_id=order["id"],
                 notification_id=f"{gateway}-order-{payment['id']}-{order['id']}",
             )
-    else:
+    elif not is_invoice_payment:
         for order in orders:
             released = await db.orders.update_one(
                 {"id": order["id"], "stock_released": {"$ne": True}}, {"$set": {
@@ -4583,7 +4587,22 @@ async def _sync_tbc_payment(payment: dict) -> str:
     except (httpx.HTTPError, TBCGatewayError) as error:
         logger.exception("Could not verify TBC payment status")
         raise HTTPException(502, "Could not verify payment with the bank. Please try again.")
-    return await _apply_bank_payment_result(payment, provider_payment)
+    amount_data = provider_payment.get("amount")
+    if isinstance(amount_data, dict):
+        provider_amount = amount_data.get("total")
+        provider_currency = amount_data.get("currency")
+    else:
+        provider_amount = amount_data
+        provider_currency = provider_payment.get("currency")
+    normalized_payment = {
+        **provider_payment,
+        "payId": provider_payment.get("payId"),
+        "merchantPaymentId": provider_payment.get("merchantPaymentId"),
+        "amount": provider_amount,
+        "currency": provider_currency,
+        "_provider_status": provider_payment.get("status"),
+    }
+    return await _apply_bank_payment_result(payment, normalized_payment)
 
 
 async def _sync_bog_payment(payment: dict) -> str:
@@ -4709,6 +4728,7 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
     order_documents = []
     store_owner = await db.users.find_one({"id": owner_id}, {"_id": 0}) or user
     for supplier_id in supplier_ids:
+        order_uuid = str(uuid.uuid4())
         order_items = [item for item in body.items if item.supplier_id == supplier_id]
         supplier = await db.users.find_one({"id": supplier_id})
         normalized_items = [{
@@ -4734,6 +4754,7 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
             "supplier_tax_id": supplier.get("identification_number", "") if supplier else "",
             "bank_account_snapshot": bank_account_snapshot(supplier),
             "items": normalized_items, "total": total, "service_fee": fee,
+            "commission_rate": commission["fee_value"], "commission_gross_amount": fee,
             "commission_status": "Active",
             "fee_payer": commission["fee_payer"], "fee_type": commission["fee_type"],
             "fee_value": commission["fee_value"], "fee_source": commission["fee_source"], "status": "Pending",
@@ -4782,7 +4803,6 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
             "reserved_items": reserved_items, "amount": amount, "currency": "GEL",
             "status": "Pending", "provider_status": "Created", "created_at": now_iso(),
             "updated_at": now_iso(),
-            "platform_split": compute_platform_split(amount, platform_settings, "app"),
         })
         await log_financial_event(
             "bank_payment_pending", user, "bank_payment", payment_id,
@@ -4805,6 +4825,121 @@ def _idempotent(scope: str, user: dict, key: Optional[str], payload, handler):
     return safeguards.run_idempotent(
         getattr(db, "idempotency_keys", None), f"{scope}:{user['id']}", key, payload, handler,
     )
+
+
+async def _start_invoice_bank_checkout(invoice_id: str, gateway: str, request: Request, user: dict) -> dict:
+    if user.get("supplier_access_role") == "branch_manager":
+        raise HTTPException(403, "Platform commission invoices are available to distributor owners only.")
+    supplier_id = supplier_owner_id(user)
+    invoice = await db.invoices.find_one({"id": invoice_id, "supplier_id": supplier_id}, {"_id": 0})
+    if not invoice:
+        raise HTTPException(404, "Invoice not found.")
+    if invoice.get("status") == "paid":
+        raise HTTPException(409, "Invoice is already paid.")
+    if effective_status(invoice) not in {"pending", "overdue"}:
+        raise HTTPException(409, "Invoice is not payable in its current state.")
+
+    settings = await get_settings()
+    if settings.get("payment_provider", "tbc") != gateway:
+        raise HTTPException(409, "Select the payment provider currently configured by the administrator.")
+    frontend_url = os.environ.get("APP_BASE_URL", "").strip().rstrip("/")
+    if not frontend_url:
+        raise HTTPException(503, "Bank invoice payment is not configured.")
+    now = datetime.now(timezone.utc)
+
+    if invoice.get("invoice_payment_processing"):
+        existing_payment = await db.bank_payments.find_one(
+            {"id": invoice.get("invoice_payment_id"), "invoice_id": invoice_id}, {"_id": 0},
+        )
+        if existing_payment:
+            payment_status = existing_payment.get("status", "Pending")
+            if payment_status not in {"Succeeded", "Failed", "Expired", "Returned", "PartialReturned", "Rejected"}:
+                payment_status = await (
+                    _sync_tbc_payment(existing_payment) if existing_payment.get("gateway") == "tbc"
+                    else _sync_bog_payment(existing_payment)
+                )
+                existing_payment = await db.bank_payments.find_one({"id": existing_payment["id"]}, {"_id": 0})
+            if payment_status == "Succeeded":
+                raise HTTPException(409, "Invoice payment has already been confirmed.")
+            if payment_status not in {"Failed", "Expired", "Returned", "PartialReturned"}:
+                raise HTTPException(409, "An invoice bank checkout is already active. Resume that payment or wait for its result.")
+        else:
+            try:
+                started = datetime.fromisoformat(invoice.get("invoice_payment_started_at", ""))
+            except (TypeError, ValueError):
+                started = datetime.now(timezone.utc)
+            if now - started < timedelta(minutes=15):
+                raise HTTPException(409, "An invoice bank checkout is already being created.")
+        await db.invoices.update_one(
+            {"id": invoice_id, "invoice_payment_id": invoice.get("invoice_payment_id")},
+            {"$unset": {"invoice_payment_processing": "", "invoice_payment_id": "", "invoice_payment_started_at": ""}},
+        )
+        invoice = await db.invoices.find_one({"id": invoice_id, "supplier_id": supplier_id}, {"_id": 0})
+
+    payment_id = str(uuid.uuid4())
+    claim = await db.invoices.update_one(
+        {"id": invoice_id, "supplier_id": supplier_id, "status": {"$ne": "paid"},
+         "invoice_payment_processing": {"$ne": True}},
+        {"$set": {"invoice_payment_processing": True, "invoice_payment_id": payment_id,
+                   "invoice_payment_started_at": now.isoformat()}},
+    )
+    if claim.modified_count != 1:
+        raise HTTPException(409, "Another payment attempt is still active for this invoice.")
+
+    payment_created = False
+    try:
+        credentials = gateway_credentials(settings, gateway)
+        (tbc_credentials if gateway == "tbc" else bog_credentials).set(credentials)
+        if gateway == "tbc":
+            validate_tbc_configuration()
+        else:
+            validate_bog_configuration()
+        amount = float(moneylib.q(invoice.get("amount")))
+        return_url = (
+            f"{frontend_url}/supplier/invoices?payment_id={payment_id}"
+            f"&payment_gateway={gateway}&invoice_id={invoice_id}"
+        )
+        if gateway == "tbc":
+            pay_id, response = await create_tbc_payment(
+                payment_id, amount, return_url, request.client.host if request.client else "",
+            )
+            if response.get("status") != "Created":
+                raise TBCGatewayError("TBC did not create the invoice payment.")
+            redirect_url = next(
+                link["uri"] for link in response.get("links", [])
+                if link.get("rel") == "approval_url"
+            )
+        else:
+            pay_id, response = await create_bog_order(
+                payment_id, amount, return_url, bog_callback_url(), [{
+                    "product_id": f"invoice:{invoice_id}",
+                    "name": f"Commission invoice {invoice.get('invoice_no', '')}",
+                    "quantity": 1, "unit_price": amount,
+                }],
+            )
+            redirect_url = response["_links"]["redirect"]["href"]
+        await db.bank_payments.insert_one({
+            "id": payment_id, "pay_id": str(pay_id), "gateway": gateway,
+            "supplier_id": supplier_id, "invoice_id": invoice_id,
+            "amount": moneylib.as_json(amount), "currency": str(invoice.get("currency") or "GEL").upper(),
+            "redirect_url": redirect_url, "status": "Pending", "provider_status": "Created",
+            "created_at": now_iso(), "updated_at": now_iso(),
+        })
+        payment_created = True
+        await log_financial_event(
+            "invoice_bank_payment_pending", user, "invoice", invoice_id,
+            status="pending", amount=moneylib.as_json(amount), currency="GEL", gateway=gateway,
+        )
+        return {"payment_id": payment_id, "gateway": gateway, "redirect_url": redirect_url}
+    except (httpx.HTTPError, TBCGatewayError, BOGGatewayError, KeyError, StopIteration) as error:
+        if payment_created:
+            await db.bank_payments.delete_one({"id": payment_id})
+        await db.invoices.update_one(
+            {"id": invoice_id, "invoice_payment_id": payment_id},
+            {"$unset": {"invoice_payment_processing": "", "invoice_payment_id": "", "invoice_payment_started_at": ""}},
+        )
+        logger.exception("Could not start %s invoice payment", gateway.upper())
+        raise HTTPException(502, "Could not start invoice payment. Please try again.") from error
 
 
 @api.post("/payments/tbc/checkout")
@@ -4872,35 +5007,54 @@ async def bog_payment_callback(request: Request):
 @api.get("/payments/tbc/{payment_id}")
 async def get_tbc_checkout_status(payment_id: str, user: dict = Depends(get_current_user)):
     payment = await db.bank_payments.find_one(
-        {"id": payment_id, "retailer_id": store_owner_id(user)}, {"_id": 0}
+        {"id": payment_id, "gateway": "tbc"}, {"_id": 0}
     )
     if not payment:
         raise HTTPException(404, "Payment not found.")
-    assigned_branch_id = user.get("assigned_branch_id") if user.get("role") == "retailer" and user.get("store_access_role") != "global_admin" else None
-    if assigned_branch_id and not await db.orders.find_one({
-        "id": {"$in": payment.get("order_ids", [])}, "branch_id": assigned_branch_id,
-    }, {"_id": 1}):
-        raise HTTPException(404, "Payment not found.")
-    return {"payment_id": payment_id, "status": payment["status"], "order_ids": payment["order_ids"]}
+    if payment.get("invoice_id"):
+        if (user.get("role") != "supplier" or user.get("supplier_access_role") == "branch_manager"
+                or supplier_owner_id(user) != payment.get("supplier_id")):
+            raise HTTPException(404, "Payment not found.")
+    else:
+        if user.get("role") != "retailer" or store_owner_id(user) != payment.get("retailer_id"):
+            raise HTTPException(404, "Payment not found.")
+        assigned_branch_id = user.get("assigned_branch_id") if user.get("store_access_role") != "global_admin" else None
+        if assigned_branch_id and not await db.orders.find_one({
+            "id": {"$in": payment.get("order_ids", [])}, "branch_id": assigned_branch_id,
+        }, {"_id": 1}):
+            raise HTTPException(404, "Payment not found.")
+    status = payment["status"]
+    if status not in {"Succeeded", "Failed", "Expired", "Returned", "PartialReturned"}:
+        status = await _sync_tbc_payment(payment)
+    return {"payment_id": payment_id, "status": status,
+            "invoice_id": payment.get("invoice_id"), "order_ids": payment.get("order_ids", [])}
 
 
 @api.get("/payments/bog/{payment_id}")
 async def get_bog_checkout_status(payment_id: str, user: dict = Depends(get_current_user)):
     payment = await db.bank_payments.find_one(
-        {"id": payment_id, "gateway": "bog", "retailer_id": store_owner_id(user)}, {"_id": 0}
+        {"id": payment_id, "gateway": "bog"}, {"_id": 0}
     )
     if not payment:
         raise HTTPException(404, "Payment not found.")
-    assigned_branch_id = user.get("assigned_branch_id") if user.get("role") == "retailer" and user.get("store_access_role") != "global_admin" else None
-    if assigned_branch_id and not await db.orders.find_one({
-        "id": {"$in": payment.get("order_ids", [])}, "branch_id": assigned_branch_id,
-    }, {"_id": 1}):
-        raise HTTPException(404, "Payment not found.")
+    if payment.get("invoice_id"):
+        if (user.get("role") != "supplier" or user.get("supplier_access_role") == "branch_manager"
+                or supplier_owner_id(user) != payment.get("supplier_id")):
+            raise HTTPException(404, "Payment not found.")
+    else:
+        if user.get("role") != "retailer" or store_owner_id(user) != payment.get("retailer_id"):
+            raise HTTPException(404, "Payment not found.")
+        assigned_branch_id = user.get("assigned_branch_id") if user.get("store_access_role") != "global_admin" else None
+        if assigned_branch_id and not await db.orders.find_one({
+            "id": {"$in": payment.get("order_ids", [])}, "branch_id": assigned_branch_id,
+        }, {"_id": 1}):
+            raise HTTPException(404, "Payment not found.")
     if payment["status"] not in {"Succeeded", "Failed", "Expired", "Returned", "PartialReturned"}:
         status = await _sync_bog_payment(payment)
     else:
         status = payment["status"]
-    return {"payment_id": payment_id, "status": status, "order_ids": payment["order_ids"]}
+        return {"payment_id": payment_id, "status": status,
+            "invoice_id": payment.get("invoice_id"), "order_ids": payment.get("order_ids", [])}
 
 
 def _page(limit: Optional[int], offset: int, default_limit: int) -> tuple:
@@ -8049,7 +8203,11 @@ async def apply_order_status(order: dict, status: str, actor_is_retailer: bool =
     if status == "Delivered" and not order.get("delivered_at"):
         set_fields["delivered_at"] = now
         if not order.get("external_order"):
-            set_fields["commission_amount"] = order.get("service_fee", moneylib.as_json(moneylib.percent_of(order.get("total", 0), 5)))
+            set_fields["commission_amount"] = order.get(
+                "commission_gross_amount", order.get("service_fee", moneylib.as_json(
+                    moneylib.percent_of(order.get("total", 0), order.get("fee_value", PLATFORM_FEE_PERCENT)),
+                )),
+            )
     query = {"id": order["id"]}
     if expected_status:
         query["status"] = expected_status
@@ -9095,24 +9253,13 @@ async def delete_admin_user(uid: str, user: dict = Depends(require_role("admin")
 @api.put("/admin/users/{uid}/commission")
 async def set_user_commission(uid: str, body: CommissionIn, user: dict = Depends(require_role("admin"))):
     target = await db.users.find_one({"id": uid}, {"_id": 0, "role": 1})
-    if not target or target.get("role") not in ("retailer", "supplier"):
+    if not target or target.get("role") != "supplier":
         raise HTTPException(404, "მომხმარებელი ვერ მოიძებნა.")
-    if body.commissionPayer and body.commissionPayer not in ("supplier", "retailer", "split"):
-        raise HTTPException(400, "საკომისიოს გადამხდელი არასწორია.")
-    if not body.enabled:
-        fields = {"customCommissionType": None, "customCommissionValue": None, "commissionPayer": None}
-    else:
-        if body.customCommissionType not in ("percent", "fixed") or body.customCommissionValue is None:
-            raise HTTPException(400, "მიუთითეთ საკომისიოს ტიპი და ოდენობა.")
-        if body.customCommissionType == "percent" and body.customCommissionValue > 100:
-            raise HTTPException(400, "პროცენტი არ უნდა აღემატებოდეს 100-ს.")
-        fields = {
-            "customCommissionType": body.customCommissionType,
-            "customCommissionValue": moneylib.as_json(moneylib.q(body.customCommissionValue)),
-            "commissionPayer": body.commissionPayer or None,
-        }
-    await db.users.update_one({"id": uid}, {"$set": fields})
-    return {"ok": True, **fields}
+    if body.enabled and (body.customCommissionType != "percent"
+                         or body.customCommissionValue != PLATFORM_FEE_PERCENT
+                         or body.commissionPayer not in (None, "supplier")):
+        raise HTTPException(409, "დისტრიბუტორის საკომისიო ფიქსირებულია: 3%, იხდის დისტრიბუტორი.")
+    return {"ok": True, "fee_type": "percent", "fee_value": PLATFORM_FEE_PERCENT, "fee_payer": "supplier"}
 
 
 @api.put("/admin/users/{uid}/status")
@@ -10215,8 +10362,6 @@ async def update_profile(body: ProfileIn, user: dict = Depends(get_current_user)
     if user.get("role") == "supplier":
         if "bank_name" in upd:
             upd["bank_name"] = _validate_bank_name(upd["bank_name"])
-        if "iban" in upd:
-            upd["iban"] = _validate_iban(upd["iban"])
         if "bank_accounts" in upd:
             accounts, seen = [], set()
             for raw in upd["bank_accounts"][:10]:
@@ -10235,9 +10380,9 @@ async def update_profile(body: ProfileIn, user: dict = Depends(get_current_user)
             if accounts:
                 upd["bank_name"], upd["iban"] = accounts[0]["bank_name"], accounts[0]["iban"]
     else:
-        upd.pop("bank_name", None)
-        upd.pop("iban", None)
         upd.pop("bank_accounts", None)
+        if "bank_name" in upd:
+            upd["bank_name"] = _validate_bank_name(upd["bank_name"])
     if user.get("role") == "supplier" and any(k in upd for k in ("bank_name", "iban", "bank_accounts")):
         before = {k: user.get(k) for k in ("bank_name", "iban", "bank_accounts")}
         after = {k: upd.get(k, user.get(k)) for k in before}
@@ -10404,7 +10549,7 @@ async def admin_upload_product_image(
 async def read_settings(user: dict = Depends(get_current_user)):
     settings = public_settings(await get_settings())
     if user.get("role") != "admin":
-        for field in ("fee_type", "fee_value", "fee_payer", "payment_split_enabled"):
+        for field in ("fee_type", "fee_value", "fee_payer", "fee_history", "fee_rate_source"):
             settings.pop(field, None)
     return settings
 
@@ -10415,16 +10560,33 @@ async def read_admin_settings(user: dict = Depends(require_role("admin"))):
 
 @api.put("/admin/settings")
 async def write_settings(body: SettingsIn, user: dict = Depends(require_role("admin"))):
-    if body.fee_type not in ("percent", "fixed"):
-        raise HTTPException(400, "Invalid fee type")
-    if body.fee_payer not in ("supplier", "retailer", "split"):
-        raise HTTPException(400, "Invalid fee payer")
+    if body.fee_type != "percent":
+        raise HTTPException(400, "Commission must be configured as a percentage.")
+    if body.fee_payer != "supplier":
+        raise HTTPException(400, "Commission is charged to distributors only.")
     if body.payment_provider is not None and body.payment_provider not in ("tbc", "bog", "stripe"):
         raise HTTPException(400, "Invalid payment provider")
-    upd = {"fee_type": body.fee_type, "fee_value": body.fee_value, "fee_payer": body.fee_payer}
+    current = await db.settings.find_one({"id": "platform"}, {"_id": 0}) or {}
+    current_rate = current.get("fee_value", PLATFORM_FEE_PERCENT)
+    if current.get("fee_type") != "percent":
+        current_rate = PLATFORM_FEE_PERCENT
+    new_rate = moneylib.as_json(moneylib.q(body.fee_value if body.fee_value is not None else current_rate))
+    history = list(current.get("fee_history") or [])
+    rate_source = current.get("fee_rate_source") or "default"
+    if body.fee_value is not None and (rate_source != "admin" or moneylib.q(current_rate) != moneylib.q(new_rate)):
+        history.append({
+            "previous_rate": moneylib.as_json(moneylib.q(current_rate)),
+            "rate": new_rate, "changed_at": now_iso(),
+            "changed_by": user.get("id", ""), "changed_by_name": user.get("name", ""),
+        })
+        rate_source = "admin"
+    upd = {
+        "fee_type": "percent", "fee_value": new_rate, "fee_payer": "supplier",
+        "fee_rate_source": rate_source, "fee_history": history[-100:],
+    }
     for k in ("issuer_name", "issuer_tax_id", "issuer_iban",
               "billing_overdue_limit", "billing_overdue_days", "billing_reminder_days",
-              "payment_provider", "payment_split_enabled"):
+              "payment_provider"):
         v = getattr(body, k)
         if v is not None:
             upd[k] = _encrypt_sensitive_fields({"issuer_iban": v})["issuer_iban"] if k == "issuer_iban" else v
@@ -10944,7 +11106,7 @@ async def do_generate_invoices(period=None):
         orders = await db.orders.find({"supplier_id": sup["id"], "status": "Delivered",
             "external_order": {"$ne": True},
             "delivered_at": {"$gte": start.isoformat(), "$lt": nxt.isoformat()}}, {"_id": 0}).to_list(5000)
-        orders = [o for o in orders if not o.get("invoice_id") and not o.get("paid_at_checkout")]
+        orders = [o for o in orders if not o.get("invoice_id") and not o.get("commission_settled")]
         orders = [o for o in orders if moneylib.order_fee(o) > 0]
         ledger = getattr(db, "commission_ledger", None)
         credits = await ledger.find({
@@ -10953,14 +11115,21 @@ async def do_generate_invoices(period=None):
         }, {"_id": 0}).sort("created_at", 1).to_list(5000) if ledger is not None else []
         if not orders:
             continue
-        line_items, amount, sales = [], moneylib.ZERO, moneylib.ZERO
+        line_items, amount, sales, returned_sales = [], moneylib.ZERO, moneylib.ZERO, moneylib.ZERO
         for o in orders:
             c = moneylib.order_fee(o)
-            order_total = moneylib.order_net_total(o)
+            order_total = moneylib.q(o.get("total"))
+            net_total = moneylib.order_net_total(o)
             amount += c
             sales += order_total
+            returned_sales += max(moneylib.ZERO, order_total - net_total)
             line_items.append({"order_no": o["order_no"], "date": (o.get("delivered_at") or "")[:10],
-                               "order_total": moneylib.as_json(order_total), "commission": moneylib.as_json(c),
+                               "payment_method": o.get("payment_method", "cash"),
+                               "order_total": moneylib.as_json(order_total),
+                               "returned_amount": moneylib.as_json(max(moneylib.ZERO, order_total - net_total)),
+                               "commissionable_sales": moneylib.as_json(net_total),
+                               "commission_rate": o.get("commission_rate", o.get("fee_value", PLATFORM_FEE_PERCENT)),
+                               "commission": moneylib.as_json(c),
                                "status": "Active"})
         accrued_amount = amount
         credit_balance = moneylib.total_sum(
@@ -10991,7 +11160,9 @@ async def do_generate_invoices(period=None):
                "supplier_tax_id": sup.get("identification_number", ""), "supplier_email": sup.get("email", ""),
                "period": period_str, "period_label": label,
                "line_items": line_items, "order_count": len(orders),
-               "total_sales": moneylib.as_json(sales), "gross_commission": moneylib.as_json(accrued_amount),
+               "total_sales": moneylib.as_json(sales), "returned_sales": moneylib.as_json(returned_sales),
+               "commissionable_sales": moneylib.as_json(sales - returned_sales),
+               "gross_commission": moneylib.as_json(accrued_amount),
                "credit_adjustment": moneylib.as_json(applied_credit), "amount": moneylib.as_json(amount), "currency": "GEL",
                "credit_adjustment_ids": [credit["id"] for credit, _, _ in applied_credit_rows],
                "status": "paid" if amount == 0 else "pending",
@@ -11049,12 +11220,26 @@ async def do_billing_check():
     invs = await db.invoices.find({"status": {"$ne": "paid"}}, {"_id": 0}).to_list(2000)
     reminded = []
     for inv in invs:
-        sup = None
         status = effective_status(inv)
+        if status not in {"pending", "overdue"}:
+            continue
+        sup = None
+        if not inv.get("card_reminder_sent"):
+            sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
+            if sup and not _user_cards(sup):
+                await notify(
+                    inv["supplier_id"],
+                    f"ინვოისის №{inv['invoice_no']} გადასახდელად პარამეტრებში დაამატეთ საბანკო ბარათი, "
+                    "შემდეგ გახსენით ინვოისი და თავად დაადასტურეთ გადახდა.",
+                    "billing", invoice_id=inv["id"],
+                    notification_id=f"invoice-card-reminder-{inv['id']}",
+                )
+                await db.invoices.update_one({"id": inv["id"]}, {"$set": {"card_reminder_sent": True}})
         if status == "overdue":
             if inv.get("reminded_on") == today:
                 continue
-            sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
+            if sup is None:
+                sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
             if sup and sup.get("email"):
                 email_invoice = _decrypt_sensitive_fields(inv)
                 await try_send_email(to=sup["email"], subject=f"Overdue: commission invoice {inv['invoice_no']}",
@@ -11073,7 +11258,8 @@ async def do_billing_check():
                 continue
             if due - now > timedelta(days=lead_days):
                 continue
-            sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
+            if sup is None:
+                sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
             if sup and sup.get("email"):
                 email_invoice = _decrypt_sensitive_fields(inv)
                 await try_send_email(to=sup["email"], subject=f"Payment due soon: invoice {inv['invoice_no']}",
@@ -11138,11 +11324,41 @@ async def list_invoices(
     return invs
 
 
+@api.get("/supplier/billing/summary")
+async def supplier_billing_summary(user: dict = Depends(require_role("supplier"))):
+    if user.get("supplier_access_role") == "branch_manager":
+        raise HTTPException(403, "Platform commission billing is available to distributor owners only.")
+    supplier_id = supplier_owner_id(user)
+    now = datetime.now(timezone.utc).astimezone(moneylib.PLATFORM_TZ)
+    start, nxt, label, _period = _month_bounds(now.year, now.month)
+    orders = await db.orders.find({
+        "supplier_id": supplier_id, "status": "Delivered", "external_order": {"$ne": True},
+        "delivered_at": {"$gte": start.isoformat(), "$lt": nxt.isoformat()},
+    }, {"_id": 0, "total": 1, "commission_amount": 1, "service_fee": 1,
+        "commission_status": 1, "items": 1}).to_list(10000)
+    invoices = await db.invoices.find({"supplier_id": supplier_id}, {"_id": 0, "amount": 1, "status": 1, "due_date": 1}).to_list(5000)
+    paid = [invoice for invoice in invoices if invoice.get("status") == "paid"]
+    unpaid = [invoice for invoice in invoices if invoice.get("status") != "paid"]
+    current_period_sales = moneylib.total_sum(moneylib.order_net_total(order) for order in orders)
+    accrued = moneylib.total_sum(moneylib.order_fee(order) for order in orders)
+    outstanding = moneylib.total_sum(invoice.get("amount", 0) for invoice in unpaid)
+    collected = moneylib.total_sum(invoice.get("amount", 0) for invoice in paid)
+    return {
+        "period_label": label,
+        "current_period_sales": moneylib.as_json(current_period_sales),
+        "accrued_commission": moneylib.as_json(accrued),
+        "unpaid_invoice_total": moneylib.as_json(outstanding),
+        "payable_total": moneylib.as_json(outstanding + accrued),
+        "paid_commission_total": moneylib.as_json(collected),
+        "unpaid_invoice_count": len(unpaid), "paid_invoice_count": len(paid),
+    }
+
+
 async def settle_invoice_payment(
     inv: dict, amount: Optional[float], reference: str,
     transaction_id: Optional[str] = None, currency: Optional[str] = None,
     paid_via: str = "bank_webhook", extra_fields: Optional[dict] = None,
-    expected_card_attempt: Optional[str] = None,
+    expected_invoice_payment: Optional[str] = None,
 ) -> dict:
     """Mark an invoice paid (idempotent); returns the stored invoice."""
     if inv.get("status") == "paid":
@@ -11159,12 +11375,11 @@ async def settle_invoice_payment(
     if currency:
         fields["paid_currency"] = currency
     selector = {"id": inv["id"], "status": {"$ne": "paid"}}
-    update = {"$set": fields}
-    if expected_card_attempt:
-        selector["card_payment_attempt_id"] = expected_card_attempt
-        update["$unset"] = {
-            "card_payment_processing": "", "card_payment_attempt_id": "", "card_payment_started_at": "",
-        }
+    update = {"$set": fields, "$unset": {
+        "invoice_payment_processing": "", "invoice_payment_id": "", "invoice_payment_started_at": "",
+    }}
+    if expected_invoice_payment:
+        selector["invoice_payment_id"] = expected_invoice_payment
     result = await db.invoices.update_one(
         selector,
         update,
@@ -11179,106 +11394,21 @@ async def settle_invoice_payment(
     return await db.invoices.find_one({"id": inv["id"]}, {"_id": 0})
 
 
-class InvoiceCardPaymentIn(BaseModel):
-    card_id: str = Field(min_length=1, max_length=100)
-
-
-async def _pay_invoice_with_saved_card(invoice_id: str, card_id: str, user: dict) -> dict:
-    if user.get("supplier_access_role") == "branch_manager":
-        raise HTTPException(403, "Platform commission invoices are available to distributor owners only.")
-    supplier_id = supplier_owner_id(user)
-    invoice = await db.invoices.find_one({"id": invoice_id, "supplier_id": supplier_id}, {"_id": 0})
-    if not invoice:
-        raise HTTPException(404, "Invoice not found.")
-    if invoice.get("status") == "paid":
-        raise HTTPException(409, "Invoice is already paid.")
-    if effective_status(invoice) not in {"pending", "overdue"}:
-        raise HTTPException(409, "Invoice is not payable in its current state.")
-
-    supplier = await db.users.find_one({"id": supplier_id}, {"_id": 0})
-    card = next((item for item in _user_cards(supplier or {}) if item.get("id") == card_id), None)
-    if not card:
-        raise HTTPException(404, "Saved payment card not found.")
-
-    attempt_id = str(uuid.uuid4())
-    now = datetime.now(timezone.utc)
-    claim = await db.invoices.update_one(
-        {"id": invoice_id, "supplier_id": supplier_id, "status": {"$ne": "paid"},
-         "$or": [
-             {"card_payment_processing": {"$ne": True}},
-             {"card_payment_started_at": {"$lt": (now - timedelta(minutes=5)).isoformat()}},
-         ]},
-        {"$set": {"card_payment_processing": True, "card_payment_attempt_id": attempt_id,
-                   "card_payment_started_at": now.isoformat()}},
-    )
-    if claim.modified_count != 1:
-        raise HTTPException(409, "Invoice payment is already being processed. Refresh and retry shortly.")
-
-    try:
-        amount = moneylib.q(invoice.get("amount"))
-        charge_reference = simulate_charge(card.get("sim_status", "ok"), float(amount))
-    except CardError as error:
-        await db.invoices.update_one(
-            {"id": invoice_id, "card_payment_attempt_id": attempt_id},
-            {"$set": {"last_card_payment_status": "declined", "last_card_payment_at": now_iso()},
-             "$unset": {"card_payment_processing": "", "card_payment_attempt_id": "", "card_payment_started_at": ""}},
-        )
-        try:
-            await log_financial_event(
-                "invoice_card_payment_failed", user, "invoice", invoice_id,
-                before={"status": invoice.get("status")}, after={"status": "unpaid"},
-                status="error", error_code="card_declined",
-            )
-        except Exception:
-            logger.exception("Could not log declined invoice card payment.")
-        raise HTTPException(402, "Card payment was declined. Choose another saved card or retry.") from error
-    except Exception as error:
-        await db.invoices.update_one(
-            {"id": invoice_id, "card_payment_attempt_id": attempt_id},
-            {"$unset": {"card_payment_processing": "", "card_payment_attempt_id": "", "card_payment_started_at": ""}},
-        )
-        logger.exception("Could not process saved-card invoice payment.")
-        raise HTTPException(503, "Payment could not be processed. Please retry.") from error
-
-    currency = str(invoice.get("currency") or "GEL").upper()
-    settled = await settle_invoice_payment(
-        invoice, moneylib.as_json(amount), charge_reference, currency=currency,
-        paid_via="saved_card",
-        extra_fields={
-            "card_charge_reference": charge_reference,
-            "paid_card_id": card.get("id"),
-            "paid_card_brand": card.get("brand", "card"),
-            "paid_card_last4": card.get("last4", ""),
-            "last_card_payment_status": "paid",
-        },
-        expected_card_attempt=attempt_id,
-    )
-    if settled.get("paid_via") != "saved_card" or settled.get("card_charge_reference") != charge_reference:
-        raise HTTPException(409, "Invoice was settled by another payment while this charge was processing.")
-    try:
-        await log_financial_event(
-            "invoice_card_payment_applied", user, "invoice", invoice_id,
-            before={"status": invoice.get("status")},
-            after={"status": "paid", "paid_via": "saved_card", "amount": moneylib.as_json(amount),
-                   "card_brand": card.get("brand", "card"), "card_last4": card.get("last4", "")},
-            status="success",
-        )
-    except Exception:
-        logger.exception("Could not log successful invoice card payment.")
-    settled["effective_status"] = effective_status(settled)
-    return {"ok": True, "invoice": settled}
+class InvoicePaymentCheckoutIn(BaseModel):
+    gateway: str = Field(pattern="^(tbc|bog)$")
 
 
 @api.post("/invoices/{iid}/pay")
-async def pay_invoice_by_saved_card(
+async def start_invoice_payment(
     iid: str,
-    body: InvoiceCardPaymentIn,
+    body: InvoicePaymentCheckoutIn,
+    request: Request,
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     user: dict = Depends(require_role("supplier")),
 ):
     return await _idempotent(
-        f"invoice-card-payment:{iid}", user, idempotency_key, body.model_dump(mode="json"),
-        lambda: _pay_invoice_with_saved_card(iid, body.card_id, user),
+        f"invoice-payment:{iid}", user, idempotency_key, body.model_dump(mode="json"),
+        lambda: _start_invoice_bank_checkout(iid, body.gateway, request, user),
     )
 
 def enforce_webhook_ip(request: Request) -> None:
@@ -11552,7 +11682,9 @@ async def invoice_pdf(iid: str, user: dict = Depends(get_current_user)):
         or inv["supplier_id"] != supplier_owner_id(user)
     ):
         raise HTTPException(404, "Invoice not found")
-    pdf = build_invoice_pdf(_decrypt_sensitive_fields(inv))
+    pdf_invoice = _decrypt_sensitive_fields(inv)
+    pdf_invoice["effective_status"] = effective_status(pdf_invoice)
+    pdf = build_invoice_pdf(pdf_invoice)
     filename = re.sub(r"[^A-Za-z0-9._-]+", "_", str(inv.get("invoice_no") or iid))
     return StreamingResponse(io.BytesIO(pdf), media_type="application/pdf",
                              headers={"Content-Disposition": f'attachment; filename="{filename}.pdf"'})
@@ -11565,17 +11697,7 @@ async def mark_invoice_paid(iid: str, user: dict = Depends(require_role("admin")
         raise HTTPException(404, "Invoice not found")
     if inv.get("status") == "paid":
         raise HTTPException(409, "Invoice is already marked as paid.")
-    await log_financial_event("invoice_marked_paid", user, "invoice", iid,
-                              before={"status": inv.get("status")}, after={"status": "paid"})
-    await db.invoices.update_one({"id": iid}, {"$set": {"status": "paid", "paid_at": now_iso()}})
-    await recompute_freeze(inv["supplier_id"])
-    await notify(
-        inv["supplier_id"], f"ინვოისი №{inv['invoice_no']} გადახდილად მოინიშნა. გმადლობთ!",
-        "billing", invoice_id=iid,
-    )
-    updated = await db.invoices.find_one({"id": iid}, {"_id": 0})
-    updated["effective_status"] = effective_status(updated)
-    return updated
+    raise HTTPException(409, "Invoice status changes only after a confirmed payment.")
 
 
 @api.post("/admin/invoices/{iid}/remind")
@@ -11614,21 +11736,22 @@ async def admin_financials(user: dict = Depends(require_role("admin"))):
     cs, cn, clabel, _ = _month_bounds(platform_now.year, platform_now.month)
     window = {"$gte": cs.isoformat(), "$lt": cn.isoformat()}
     commission_fields = {"_id": 0, "supplier_id": 1, "total": 1, "commission_amount": 1, "service_fee": 1,
-                         "invoice_id": 1, "paid_at_checkout": 1}
+                         "invoice_id": 1, "commission_settled": 1, "paid_at_checkout": 1}
     # Three batched queries instead of two queries per supplier.
     suppliers, invs_all, cur_all, chk_all = await asyncio.gather(
         db.users.find({"role": "supplier"}, {"_id": 0, "password_hash": 0}).to_list(1000),
         db.invoices.find({}, {"_id": 0, "line_items": 0}).sort("created_at", -1).to_list(3000),
         db.orders.find({"status": "Delivered", "external_order": {"$ne": True}, "delivered_at": window},
                        commission_fields).to_list(20000),
-        db.orders.find({"external_order": {"$ne": True}, "paid_at_checkout": True, "created_at": window},
+        db.orders.find({"external_order": {"$ne": True}, "commission_settled": True, "created_at": window},
                        commission_fields).to_list(20000),
     )
-    invs_by_supplier, cur_by_supplier, chk_by_supplier = {}, {}, {}
+    invs_by_supplier, all_cur_by_supplier, cur_by_supplier, chk_by_supplier = {}, {}, {}, {}
     for inv in invs_all:
         invs_by_supplier.setdefault(inv["supplier_id"], []).append(inv)
     for order in cur_all:
-        if not order.get("invoice_id") and not order.get("paid_at_checkout"):
+        all_cur_by_supplier.setdefault(order.get("supplier_id"), []).append(order)
+        if not order.get("invoice_id") and not order.get("commission_settled"):
             cur_by_supplier.setdefault(order.get("supplier_id"), []).append(order)
     for order in chk_all:
         chk_by_supplier.setdefault(order.get("supplier_id"), []).append(order)
@@ -11639,8 +11762,9 @@ async def admin_financials(user: dict = Depends(require_role("admin"))):
         for i in s_invs:
             i["effective_status"] = effective_status(i)
         cur = cur_by_supplier.get(sup["id"], [])
+        sales_orders = all_cur_by_supplier.get(sup["id"], [])
         accrued = moneylib.total_sum(moneylib.order_fee(o) for o in cur)
-        month_sales = moneylib.total_sum(o.get("total") for o in cur)
+        month_sales = moneylib.total_sum(moneylib.order_net_total(o) for o in sales_orders)
         checkout_collected = moneylib.total_sum(moneylib.order_fee(o) for o in chk_by_supplier.get(sup["id"], []))
         outstanding = moneylib.total_sum(i["amount"] for i in s_invs if i["effective_status"] != "paid")
         collected = moneylib.total_sum(i["amount"] for i in s_invs if i["effective_status"] == "paid") + checkout_collected
@@ -11979,7 +12103,7 @@ async def cron_billing_check(background: BackgroundTasks, authorization: Optiona
     return {"accepted": True}
 
 
-# ---------- payment cards & checkout split (sandbox gateway) ----------
+# ---------- saved payment cards & checkout methods ----------
 class CardIn(BaseModel):
     number: str
     exp: str
@@ -12081,71 +12205,6 @@ async def list_payouts(user: dict = Depends(get_current_user)):
     else:
         raise HTTPException(403, "Not allowed")
     return await db.payouts.find(q, {"_id": 0}).sort("created_at", -1).to_list(1000)
-
-
-async def do_auto_debit():
-    now = datetime.now(timezone.utc)
-    invs = await db.invoices.find({"status": {"$ne": "paid"}}, {"_id": 0}).to_list(2000)
-    charged = []
-    for inv in invs:
-        try:
-            due = datetime.fromisoformat(inv["due_date"])
-        except Exception:
-            continue
-        if now < due:
-            continue  # not yet due
-        sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
-        if not sup or not sup.get("card_verified"):
-            continue
-        attempt_id = str(uuid.uuid4())
-        claim = await db.invoices.update_one(
-            {"id": inv["id"], "status": {"$ne": "paid"},
-             "$or": [
-                 {"card_payment_processing": {"$ne": True}},
-                 {"card_payment_started_at": {"$lt": (now - timedelta(minutes=5)).isoformat()}},
-             ]},
-            {"$set": {"card_payment_processing": True, "card_payment_attempt_id": attempt_id,
-                       "card_payment_started_at": now.isoformat()}},
-        )
-        if claim.modified_count != 1:
-            continue
-        try:
-            ref = simulate_charge(sup.get("card_sim_status", "ok"), inv["amount"])
-        except CardError:
-            await db.invoices.update_one(
-                {"id": inv["id"], "card_payment_attempt_id": attempt_id},
-                {"$set": {"last_card_payment_status": "declined", "last_card_payment_at": now_iso()},
-                 "$unset": {"card_payment_processing": "", "card_payment_attempt_id": "", "card_payment_started_at": ""}},
-            )
-            await notify(
-                inv["supplier_id"],
-                f"ინვოისის №{inv['invoice_no']} ავტომატური ჩამოჭრა ვერ შესრულდა. "
-                "განაახლეთ ბარათის მონაცემები ან გადაიხადეთ ხელით.",
-                "billing", invoice_id=inv["id"],
-            )
-            continue
-        settled = await settle_invoice_payment(
-            inv, inv.get("amount"), ref, currency=str(inv.get("currency") or "GEL").upper(),
-            paid_via="auto_debit", expected_card_attempt=attempt_id,
-            extra_fields={"payment_ref": ref, "auto_debited": True},
-        )
-        if settled.get("paid_via") == "auto_debit" and settled.get("payment_ref") == ref:
-            charged.append(inv["invoice_no"])
-    return charged
-
-
-@api.post("/cron/auto-debit")
-async def cron_auto_debit(background: BackgroundTasks, authorization: Optional[str] = Header(None)):
-    # Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
-    _check_cron_auth(authorization)
-    background.add_task(do_auto_debit)
-    return {"accepted": True}
-
-
-@api.post("/admin/auto-debit/run")
-async def admin_run_auto_debit(user: dict = Depends(require_role("admin"))):
-    charged = await do_auto_debit()
-    return {"charged": charged, "count": len(charged)}
 
 
 app.add_middleware(CORSMiddleware, allow_credentials=False,

@@ -5,10 +5,8 @@ import { Plus, Save, Percent, Tags, Building2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
-import { cn } from "@/lib/utils";
 
 export default function AdminSettings() {
   const { t } = useI18n();
@@ -21,12 +19,21 @@ export default function AdminSettings() {
     api.get("/categories").then((r) => setCats(r.data));
   }, []);
 
-  const saveFee = async () => {
-    try { const { data } = await api.put("/admin/settings", { fee_type: s.fee_type, fee_value: parseFloat(s.fee_value) || 0, fee_payer: s.fee_payer }); setS(data); toast.success(t("adm.feeSaved")); }
-    catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
+  const saveRate = async () => {
+    const feeValue = Number(s.fee_value);
+    if (!Number.isFinite(feeValue) || feeValue < 0 || feeValue > 100) {
+      toast.error(t("adm.feeRateInvalid"));
+      return;
+    }
+    try {
+      const { data } = await api.put("/admin/settings", { fee_type: "percent", fee_value: feeValue, fee_payer: "supplier" });
+      setS(data);
+      toast.success(t("adm.feeSaved"));
+    } catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
   };
+
   const saveIssuer = async () => {
-    try { const { data } = await api.put("/admin/settings", { fee_type: s.fee_type, fee_value: parseFloat(s.fee_value) || 0, fee_payer: s.fee_payer, issuer_name: s.issuer_name || "", issuer_tax_id: s.issuer_tax_id || "", issuer_iban: s.issuer_iban || "", payment_provider: s.payment_provider || "tbc", payment_client_id: s.payment_client_id || "", payment_secret: s.payment_secret || "", payment_split_enabled: !!s.payment_split_enabled }); setS(data); toast.success(t("bill.issuerSaved")); }
+    try { const { data } = await api.put("/admin/settings", { issuer_name: s.issuer_name || "", issuer_tax_id: s.issuer_tax_id || "", issuer_iban: s.issuer_iban || "", payment_provider: s.payment_provider || "tbc", payment_client_id: s.payment_client_id || "", payment_secret: s.payment_secret || "" }); setS(data); toast.success(t("bill.issuerSaved")); }
     catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
   };
   const addCat = async () => {
@@ -45,25 +52,28 @@ export default function AdminSettings() {
         <h3 className="flex items-center gap-2 text-lg font-semibold"><Percent className="h-5 w-5 text-primary" /> {t("adm.feeSettings")}</h3>
         <div className="mt-4 space-y-4">
           <div>
-            <Label>{t("adm.feeType")}</Label>
-            <div className="mt-1.5 flex gap-2">
-              {[["percent", "adm.feePercent"], ["fixed", "adm.feeFixed"]].map(([v, k]) => (
-                <button key={v} onClick={() => setS({ ...s, fee_type: v })} data-testid={`fee-type-${v}`}
-                  className={cn("flex-1 rounded-lg border-2 px-3 py-2 text-sm font-medium transition-colors duration-200", s.fee_type === v ? "border-primary bg-primary/5 text-foreground" : "border-border text-muted-foreground")}>{t(k)}</button>
-              ))}
+            <Label htmlFor="fee-rate">{t("adm.feePercent")}</Label>
+            <div className="mt-1.5 flex items-center gap-2">
+              <Input id="fee-rate" type="number" min="0" max="100" step="0.01" value={s.fee_value ?? 3} onChange={(event) => setS({ ...s, fee_value: event.target.value })} data-testid="fee-value" />
+              <span className="text-sm font-semibold">%</span>
             </div>
           </div>
-          <div><Label htmlFor="fv">{t("adm.feeValue")}</Label><Input id="fv" type="number" value={s.fee_value} onChange={(e) => setS({ ...s, fee_value: e.target.value })} className="mt-1.5" data-testid="fee-value" /></div>
-          <div>
-            <Label>{t("adm.feePayer")}</Label>
-            <div className="mt-1.5 grid grid-cols-3 gap-2">
-              {[["supplier", "adm.payerSupplier"], ["retailer", "adm.payerRetailer"], ["split", "adm.paySplit"]].map(([v, k]) => (
-                <button key={v} onClick={() => setS({ ...s, fee_payer: v })} data-testid={`fee-payer-${v}`}
-                  className={cn("rounded-lg border-2 px-2 py-2 text-xs font-medium transition-colors duration-200", s.fee_payer === v ? "border-primary bg-primary/5 text-foreground" : "border-border text-muted-foreground")}>{t(k)}</button>
-              ))}
+          <p className="mt-2 text-sm text-muted-foreground">{t("adm.feeDistributorOnly")}</p>
+          {s.fee_rate_source === "default" && <p className="text-xs text-muted-foreground">{t("adm.feeRateDefault")}</p>}
+          <Button onClick={saveRate} data-testid="save-fee-btn"><Save className="mr-1.5 h-4 w-4" /> {t("adm.saveFee")}</Button>
+          {!!s.fee_history?.length && (
+            <div className="border-t border-border pt-3" data-testid="commission-rate-history">
+              <h4 className="mb-2 text-sm font-semibold">{t("adm.feeHistory")}</h4>
+              <ul className="space-y-1 text-xs text-muted-foreground">
+                {[...s.fee_history].reverse().map((entry, index) => (
+                  <li key={`${entry.changed_at}-${index}`} className="flex flex-wrap justify-between gap-x-3 gap-y-1">
+                    <span>{entry.previous_rate}% → {entry.rate}% · {entry.changed_by_name || entry.changed_by}</span>
+                    <time dateTime={entry.changed_at}>{new Date(entry.changed_at).toLocaleString()}</time>
+                  </li>
+                ))}
+              </ul>
             </div>
-          </div>
-          <Button onClick={saveFee} data-testid="save-fee-btn"><Save className="mr-1.5 h-4 w-4" /> {t("adm.saveFee")}</Button>
+          )}
         </div>
       </div>
 
@@ -82,10 +92,6 @@ export default function AdminSettings() {
           </div>
           <div><Label htmlFor="pcid">{t("pay.clientId")}</Label><Input id="pcid" value={s.payment_client_id || ""} onChange={(e) => setS({ ...s, payment_client_id: e.target.value })} className="mt-1.5" autoComplete="off" data-testid="payment-client-id" /></div>
           <div><Label htmlFor="psec">{t("pay.secret")}</Label><Input id="psec" type="password" value={s.payment_secret || ""} onChange={(e) => setS({ ...s, payment_secret: e.target.value })} placeholder={s.payment_secret_set ? t("pay.secretKeep") : ""} className="mt-1.5" autoComplete="new-password" data-testid="payment-secret" /></div>
-          <div className="flex items-center justify-between gap-3">
-            <Label htmlFor="psplit">{t("pay.split")}</Label>
-            <Switch id="psplit" checked={!!s.payment_split_enabled} onCheckedChange={(v) => setS({ ...s, payment_split_enabled: v })} data-testid="payment-split-toggle" />
-          </div>
           <Button onClick={saveIssuer} data-testid="save-issuer-btn"><Save className="mr-1.5 h-4 w-4" /> {t("bill.saveIssuer")}</Button>
         </div>
       </div>

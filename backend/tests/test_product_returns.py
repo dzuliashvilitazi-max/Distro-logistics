@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
 
+import money as moneylib
 import server
 
 
@@ -66,6 +67,26 @@ def test_return_request_pending_and_supplier_approval_updates_stock_once(returns
     repeated = client.patch(f"/api/supplier/returns/{return_id}/decision", json={"decision": "APPROVED"})
     assert repeated.status_code == 409
     assert asyncio.run(database.warehouse_inventory.find_one({"product_id": "product-1"}))["stock"] == 9
+
+
+def test_pre_invoice_return_reduces_paid_at_checkout_commission_proportionally(returns_client):
+    client, database = returns_client
+    asyncio.run(database.orders.update_one({"id": "order-1"}, {"$set": {"paid_at_checkout": True}}))
+    request = client.post("/api/returns", json={
+        "order_id": "order-1", "product_id": "product-1", "quantity": 2,
+        "reason": "damaged", "comment": "Two units returned.",
+    })
+    assert request.status_code == 201
+    server.app.dependency_overrides[server.get_current_user] = lambda: SUPPLIER
+
+    approved = client.patch(f"/api/supplier/returns/{request.json()['id']}/decision", json={
+        "decision": "APPROVED", "comment": "Accepted.",
+    })
+
+    assert approved.status_code == 200, approved.text
+    order = asyncio.run(database.orders.find_one({"id": "order-1"}))
+    assert moneylib.order_fee(order) == moneylib.q(1.5)
+    assert asyncio.run(database.commission_ledger.count_documents({"type": "credit"})) == 0
 
 
 def test_post_invoice_returns_create_partial_and_full_commission_credits(returns_client):

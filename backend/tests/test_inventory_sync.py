@@ -176,12 +176,6 @@ def test_dashboard_separates_app_and_external_sales(monkeypatch):
         server.app.dependency_overrides.pop(server.get_current_user, None)
 
 
-def test_platform_split_only_for_app_orders():
-    settings = {"payment_split_enabled": True}
-    assert server.compute_platform_split(100, settings, "app")["platform_amount"] == 3.0
-    assert server.compute_platform_split(100, settings, "external") is None
-
-
 def test_manual_endpoint_and_api_key_webhook(monkeypatch):
     client, db = install(monkeypatch)
     try:

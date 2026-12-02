@@ -68,12 +68,12 @@ def supplier_payload():
         "name": "QA Supplier",
         "role": "supplier",
         "business_name": "QA Bev Co",
-        "identification_number": "TAX-9988776",
+        "identification_number": "123456789",
         "phone": "+995555112233",
         "address": "123 Rustaveli Ave",
         "city": "Tbilisi",
         "category": "Beverages",
-        "bank_name": "Bank of Georgia",
+        "bank_name": "საქართველოს ბანკი",
         "iban": "GE29NB0000000101904917",
         "accept_terms": True,
     }
@@ -165,7 +165,7 @@ class TestOtpVerifyAndPersistence:
             "phone": "+995599998888",
             "category": "Snacks & Sweets",
             "business_name": "QA Bev Co UPDATED",
-            "iban": "GE00NEWIBAN0000001234",
+            "iban": "GE02NB0000000101904918",
             "address": "456 New Address St",
         }
         pu = requests.put(f"{API}/profile", json=new_data, headers=headers)

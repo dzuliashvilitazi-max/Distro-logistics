@@ -38,16 +38,15 @@ B2B Distribution & Logistics web app. Three roles — Supplier/Distributor, Reta
 - **Crons**: generate-invoices (monthly) + billing-check (daily: mark overdue, freeze, email reminders). Bearer WEBHOOK_CRON_SECRET, 401 without.
 - **Admin issuer settings** in Admin Settings (legal name, tax ID, IBAN).
 
-### Card Payments & Split (2026-06) — simulated gateway
+### Card Payments & Distributor Commission Billing (2026-06) — simulated legacy card path + hosted bank checkout
 - **Constraint**: Stripe does not operate in Georgia (claimable sandbox returned `country_not_supported`), so a self-contained payment simulator (`backend/payments.py`) was built — Luhn/expiry/CVC validation, a temporary authorization hold on add-card, and token-only storage (brand+last4, no PAN/CVC). It can be replaced with a supported local provider. No real money moves.
-- **Card on file** (`/api/payments/cards` add/get/delete) for retailers & suppliers via reusable `CardForm.jsx` (Profile + Supplier Invoices). Payment scenarios use generated card fixtures and simulated processor responses.
-- **Online checkout split** (`payment_method:"online"`): charges retailer card, marks order `paid_at_checkout`, computes `supplier_payout = total - commission`, platform keeps commission; writes `payouts` ledger (`GET /api/payments/payouts`).
-- **Smart invoicing**: paid-at-checkout orders excluded from monthly invoices & accrued; surfaced as `checkout_collected` in `/api/admin/financials` (shown as "Paid at checkout" per supplier) and rolled into collected.
-- **Auto-debit on the 6th** (`do_auto_debit`, cron `/api/cron/auto-debit`, admin `/api/admin/auto-debit/run`): charges supplier saved card for due/overdue invoices → marks paid + unfreezes. Freeze still enforced on frozen suppliers at order placement & status change.
-- Cron added to `.emergent/crons.yml` (auto-debit, 6th 07:00 UTC). 3 crons total.
+- **Card on file** (`/api/payments/cards` add/get/delete) is managed from Profile settings. Legacy simulated card checkout remains for the old `online` order method; hosted TBC/BOG checkouts verify real provider responses.
+- **Online checkout** (`payment_method:"online"`): the buyer's full order amount is recorded; no platform commission is withheld or payout is created. The distributor's commission is accrued after delivery and invoiced with all other payment methods.
+- **Smart invoicing**: all delivered, non-external orders accrue commission from their order-time rate snapshot, including paid-at-checkout orders. Admin financials separates sales, accrued commission, unpaid invoices and invoice payments.
+- **Manual invoice payment**: distributor owners initiate hosted TBC/BOG invoice checkout. Invoice status changes only after exact amount/currency confirmation from the provider. Saved cards are never charged automatically. Overdue freezes remain enforced.
 
 ### Terms of Service & Privacy acceptance (2026-06)
-- Public `/terms` and `/privacy` pages (localized headings; legal body in EN) covering B2B facilitation, supplier fulfillment, monthly commission 5-day due date, auto-debit authorization, and PCI-DSS. Linked from the landing footer and the registration form.
+- Public `/terms` and `/privacy` pages (localized headings; legal body in EN) covering B2B facilitation, distributor fulfillment, monthly commission 5-day due date, manual payment authorization, and PCI-DSS. Linked from the landing footer and the registration form.
 - Registration requires a mandatory "I agree to the Terms of Service and Privacy Policy" checkbox with clickable links; Create account is disabled until checked (backend also rejects with 400 if `accept_terms` is not true).
 - Consent audit recorded at signup: `terms_accepted`, `terms_accepted_at` (UTC), `terms_accepted_ip` (first X-Forwarded-For hop), `terms_version` on the user, plus an immutable record in the `terms_acceptances` collection (user_id, email, role, version, timestamp, ip, user_agent).
 

@@ -67,11 +67,3 @@ def simulate_hold(sim_status: str, amount: float) -> str:
     if sim_status == "decline_add":
         raise CardError("Card was declined")
     return "hold_sim_" + uuid.uuid4().hex[:16]
-
-
-def simulate_charge(sim_status: str, amount: float) -> str:
-    if sim_status in ("decline_add", "charge_decline"):
-        raise CardError("Card was declined")
-    if amount <= 0:
-        raise CardError("Invalid amount")
-    return "ch_sim_" + uuid.uuid4().hex[:20]

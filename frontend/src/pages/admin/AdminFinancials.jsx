@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { useI18n } from "@/context/I18nContext";
 import { StatusBadge } from "@/components/StatusBadge";
-import { Wallet, RefreshCw, Download, BadgeCheck, BellRing, Snowflake, Loader2, ChevronLeft, ChevronRight } from "lucide-react";
+import { Wallet, RefreshCw, Download, BellRing, Snowflake, Loader2, ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
@@ -122,14 +122,6 @@ export default function AdminFinancials() {
       toast.success(res.count ? `${res.count} ${t("bill.generated")}` : t("bill.generateNone"));
       load();
     } catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
-    finally { setBusy(""); }
-  };
-
-  const markPaid = async (inv) => {
-    if (!window.confirm(t("bill.confirmPaid"))) return;
-    setBusy(inv.id);
-    try { await api.put(`/admin/invoices/${inv.id}/paid`); toast.success(t("bill.markedPaid")); load(); }
-    catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
     finally { setBusy(""); }
   };
 
@@ -274,9 +266,6 @@ export default function AdminFinancials() {
                               <>
                                 <Button size="sm" variant="outline" onClick={() => remind(inv)} disabled={busy === inv.id + "-r"} data-testid={`fin-remind-${inv.invoice_no}`}>
                                   {busy === inv.id + "-r" ? <Loader2 className="h-4 w-4 animate-spin" /> : <BellRing className="mr-1 h-3.5 w-3.5" />}{t("bill.remind")}
-                                </Button>
-                                <Button size="sm" onClick={() => markPaid(inv)} disabled={busy === inv.id} data-testid={`fin-markpaid-${inv.invoice_no}`}>
-                                  {busy === inv.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <BadgeCheck className="mr-1 h-3.5 w-3.5" />}{t("bill.markPaid")}
                                 </Button>
                               </>
                             )}

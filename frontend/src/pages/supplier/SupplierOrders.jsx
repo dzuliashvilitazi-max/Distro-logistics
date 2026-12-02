@@ -287,9 +287,8 @@ export default function SupplierOrders() {
                 ))}
                 {o.commission_breakdown && (
                   <dl className="mt-2 space-y-0.5 rounded-md bg-secondary/40 p-2.5 text-xs" data-testid={`commission-breakdown-${o.id}`}>
-                    <div className="flex justify-between"><dt className="text-muted-foreground">საბაზისო თანხა</dt><dd className="font-mono">₾{Number(o.commission_breakdown.base_amount).toFixed(2)}</dd></div>
-                    <div className="flex justify-between"><dt className="text-muted-foreground">პლატფორმის საკომისიო{o.commission_breakdown.fee_type === "percent" ? ` (${o.commission_breakdown.fee_value}%)` : ""}</dt><dd className="font-mono">−₾{Number(o.commission_breakdown.commission).toFixed(2)}</dd></div>
-                    <div className="flex justify-between border-t border-border pt-0.5 font-semibold"><dt>თქვენთვის გადასახდელი</dt><dd className="font-mono">₾{Number(o.commission_breakdown.distributor_net).toFixed(2)}</dd></div>
+                    <div className="flex justify-between"><dt className="text-muted-foreground">{tr("orders.orderTotal")}</dt><dd className="font-mono">₾{Number(o.commission_breakdown.base_amount).toFixed(2)}</dd></div>
+                    <div className="flex justify-between border-t border-border pt-0.5"><dt className="text-muted-foreground">{tr("orders.commissionBilledSeparately")}{o.commission_breakdown.fee_type === "percent" ? ` (${o.commission_breakdown.fee_value}%)` : ""}</dt><dd className="font-mono">₾{Number(o.commission_breakdown.commission).toFixed(2)}</dd></div>
                   </dl>
                 )}
                 {o.notes && <p className="pt-1 text-xs text-muted-foreground"><span className="font-semibold text-foreground">{tr("orders.notes")}:</span> {o.notes}</p>}

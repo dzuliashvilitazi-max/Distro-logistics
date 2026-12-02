@@ -12,7 +12,8 @@ import { toast } from "sonner";
 import { BusinessSectorCheckboxes } from "@/components/BusinessSectorCheckboxes";
 import { ESTABLISHMENT_TYPES } from "@/lib/businessEntity";
 import { CityMultiSelect } from "@/components/CityMultiSelect";
-import { GEORGIAN_BANKS, normalizeIban, isValidGeIban } from "@/lib/banks";
+import { GEORGIAN_BANKS, validateGeorgianIban } from "@/lib/banks";
+import { GeorgianIbanField } from "@/components/GeorgianIbanField";
 import { cn } from "@/lib/utils";
 
 export default function Auth({ mode }) {
@@ -29,7 +30,7 @@ export default function Auth({ mode }) {
   const [mustChangePassword, setMustChangePassword] = useState(false);
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [form, setForm] = useState({ email: "", password: "", name: "", business_name: "", address: "", city: "", cities: [], phone: "", category: "", category_ids: [], business_sectors: [], identification_number: "", vat_registered: null, establishment_type: "grocery", establishment_type_other: "", card_name: "", card_number: "", card_expiry: "", bank_name: "", iban: "" });
+  const [form, setForm] = useState({ email: "", password: "", name: "", business_name: "", address: "", city: "", cities: [], phone: "", category: "", category_ids: [], business_sectors: [], identification_number: "", vat_registered: null, establishment_type: "grocery", establishment_type_other: "", bank_name: "", iban: "" });
 
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
@@ -37,12 +38,18 @@ export default function Auth({ mode }) {
     e.preventDefault();
     if (isRegister && !agreed) { toast.error(t("auth.mustAgree")); return; }
     if (isRegister && form.vat_registered === null) { toast.error(t("vat.required")); return; }
-    if (isRegister && role === "supplier" && !isValidGeIban(form.iban)) { toast.error("IBAN: GE + 20 სიმბოლო (მაგ. GE29TB1234567890123456)"); return; }
+    if (isRegister) {
+      const ibanStatus = validateGeorgianIban(form.iban).status;
+      if (ibanStatus !== "valid") {
+        toast.error(t(ibanStatus === "empty" ? "iban.required" : ibanStatus === "format" ? "iban.format" : "iban.invalid"));
+        if (ibanStatus !== "empty") toast.message(t("iban.retry"));
+        return;
+      }
+    }
     setLoading(true);
     try {
       if (isRegister) {
-        const extra = role === "supplier" ? { card_name: "", card_number: "", card_expiry: "" } : {};
-        const res = await register({ ...form, ...extra, role, accept_terms: true });
+        const res = await register({ ...form, role, accept_terms: true });
         if (res.verification_required) {
           setVerifyEmail(res.email);
           toast.success(`${t("verify.sentTo")} ${res.email}`);
@@ -194,35 +201,21 @@ export default function Auth({ mode }) {
                         <Input id="establishment-type-other" value={form.establishment_type_other} onChange={set("establishment_type_other")} required data-testid="register-establishment-other" />
                       </div>
                     )}
-                    <div className="rounded-lg border border-border p-3">
-                      <p className="mb-2 text-sm font-semibold">{t("reg.cardSection")}</p>
-                      <div className="space-y-2">
-                        <Input value={form.card_name} onChange={set("card_name")} placeholder={t("reg.cardName")} data-testid="register-card-name" />
-                        <Input value={form.card_number} onChange={set("card_number")} placeholder={t("reg.cardNumber")} data-testid="register-card-number" />
-                        <div className="grid grid-cols-2 gap-2">
-                          <Input value={form.card_expiry} onChange={set("card_expiry")} placeholder={t("reg.expiry")} data-testid="register-card-expiry" />
-                          <Input placeholder={t("reg.cvc")} data-testid="register-card-cvc" />
-                        </div>
-                        <p className="text-[11px] text-muted-foreground">{t("reg.saveCard")}</p>
-                      </div>
-                    </div>
                   </>
                 )}
                 {role === "supplier" && (
-                  <>
-                    <BusinessSectorCheckboxes value={form.business_sectors} onChange={(sectors) => setForm((f) => ({ ...f, business_sectors: sectors }))} idPrefix="reg-sector" />
-                    <div className="rounded-lg border border-border p-3">
-                      <p className="mb-2 text-sm font-semibold">{t("reg.bankSection")}</p>
-                      <div className="space-y-2">
-                        <select value={form.bank_name} onChange={set("bank_name")} className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm" data-testid="register-bank-name">
-                          <option value="">{t("reg.bankName")}</option>
-                          {GEORGIAN_BANKS.map((b) => <option key={b} value={b}>{b}</option>)}
-                        </select>
-                        <Input value={form.iban} onChange={(e) => setForm((f) => ({ ...f, iban: normalizeIban(e.target.value) }))} placeholder={t("reg.iban")} maxLength={22} data-testid="register-iban" />
-                      </div>
-                    </div>
-                  </>
+                  <BusinessSectorCheckboxes value={form.business_sectors} onChange={(sectors) => setForm((f) => ({ ...f, business_sectors: sectors }))} idPrefix="reg-sector" />
                 )}
+                <div className="rounded-lg border border-border p-3">
+                  <p className="mb-2 text-sm font-semibold">{t("reg.bankSection")}</p>
+                  <div className="space-y-2">
+                    <select value={form.bank_name} onChange={set("bank_name")} className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm" data-testid="register-bank-name">
+                      <option value="">{t("reg.bankName")}</option>
+                      {GEORGIAN_BANKS.map((b) => <option key={b} value={b}>{b}</option>)}
+                    </select>
+                    <GeorgianIbanField id="register-iban" value={form.iban} onChange={(iban) => setForm((current) => ({ ...current, iban }))} required testId="register-iban" />
+                  </div>
+                </div>
               </>
             )}
             <div><Label htmlFor="email">{t("auth.email")}</Label><Input id="email" type="email" required value={form.email} onChange={set("email")} className="mt-1.5" data-testid="auth-email" placeholder="you@business.com" /></div>

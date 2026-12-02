@@ -11,6 +11,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { StatusBadge } from "@/components/StatusBadge";
 import { CardForm } from "@/components/CardForm";
 import { GEORGIAN_BANKS, normalizeIban, isValidGeIban } from "@/lib/banks";
+import { GeorgianIbanField } from "@/components/GeorgianIbanField";
 import { LogoUpload } from "@/components/BusinessLogo";
 import { ApiIntegrations } from "@/components/ApiIntegrations";
 import { BusinessSectorCheckboxes } from "@/components/BusinessSectorCheckboxes";
@@ -24,7 +25,7 @@ export default function Profile() {
   const { user, refreshUser, setUser } = useAuth();
   const { refreshBranches } = useStoreBranch();
   const { t } = useI18n();
-  const [form, setForm] = useState({ name: user.name || "", business_name: user.business_name || "", email: user.email || "", address: user.address || "", phone: user.phone || "", accountant_email: user.accountant_email || "", city: canonCity(user.city), cities: user.cities?.length ? user.cities.map(canonCity) : (user.city ? [canonCity(user.city)] : []), category_ids: user.category_ids || [], business_sectors: user.servedSectors || user.served_sectors || user.business_sectors || [], identification_number: user.identification_number || "", establishment_type: user.entityType || user.entity_type || user.businessType || user.business_type || user.establishment_type || "grocery", establishment_type_other: user.establishment_type_other || "", card_name: user.card_name || "", card_number: "", card_expiry: user.card_expiry || "", bank_name: user.bank_name || "", iban: user.iban || "", vat_registered: Boolean(user.vat_registered) });
+  const [form, setForm] = useState({ name: user.name || "", business_name: user.business_name || "", email: user.email || "", address: user.address || "", phone: user.phone || "", accountant_email: user.accountant_email || "", city: canonCity(user.city), cities: user.cities?.length ? user.cities.map(canonCity) : (user.city ? [canonCity(user.city)] : []), category_ids: user.category_ids || [], business_sectors: user.servedSectors || user.served_sectors || user.business_sectors || [], identification_number: user.identification_number || "", establishment_type: user.entityType || user.entity_type || user.businessType || user.business_type || user.establishment_type || "grocery", establishment_type_other: user.establishment_type_other || "", bank_name: user.bank_name || "", iban: user.iban || "", vat_registered: Boolean(user.vat_registered) });
   const [saving, setSaving] = useState(false);
   const [extraBanks, setExtraBanks] = useState(() => (user.bank_accounts || []).filter((a) => a.iban && a.iban !== user.iban).map((a) => ({ bank_name: a.bank_name || "", iban: a.iban })));
   const currentEntityType = user.entityType || user.entity_type || user.businessType || user.business_type || user.establishment_type || "grocery";
@@ -36,13 +37,22 @@ export default function Profile() {
 
   const save = async (e) => {
     e.preventDefault();
-    if (user.role === "supplier" && !isValidGeIban(form.iban)) { toast.error("IBAN: GE + 20 სიმბოლო (მაგ. GE29TB1234567890123456)"); return; }
-    if (user.role === "supplier" && !isValidGeIban(form.iban)) { toast.error("IBAN: GE + 20 სიმბოლო (მაგ. GE29TB1234567890123456)"); return; }
-    if (user.role === "supplier" && extraBanks.some((a) => a.iban && !isValidGeIban(a.iban))) { toast.error("IBAN: GE + 20 სიმბოლო (მაგ. GE29TB1234567890123456)"); return; }
+    const ibanChanged = normalizeIban(form.iban) !== normalizeIban(user.iban);
+    if (ibanChanged && !isValidGeIban(form.iban)) {
+      toast.error(t(form.iban ? "iban.invalid" : "iban.required"));
+      if (form.iban) toast.message(t("iban.retry"));
+      return;
+    }
+    if (user.role === "supplier" && extraBanks.some((account) => account.iban && !isValidGeIban(account.iban))) {
+      toast.error(t("iban.invalid"));
+      toast.message(t("iban.retry"));
+      return;
+    }
     setSaving(true);
     const payload = { ...form };
+    if (!ibanChanged) delete payload.iban;
+    if (form.bank_name === (user.bank_name || "")) delete payload.bank_name;
     if (user.role === "supplier") payload.bank_accounts = [{ bank_name: form.bank_name, iban: form.iban }, ...extraBanks].filter((a) => a.iban);
-    if (user.role !== "retailer") { delete payload.card_name; delete payload.card_number; delete payload.card_expiry; }
     if (user.role !== "supplier") { delete payload.cities; delete payload.category_ids; delete payload.business_sectors; }
     else delete payload.category_ids;
     delete payload.establishment_type; delete payload.establishment_type_other;
@@ -99,9 +109,6 @@ export default function Profile() {
               </div>
             </div>
           </div>
-          {user.role === "retailer" && (
-            <CardForm />
-          )}
           {user.role === "supplier" && (
             <>
               <BusinessSectorCheckboxes value={form.business_sectors} onChange={(sectors) => setForm({ ...form, business_sectors: sectors })} idPrefix="profile-sector" />
@@ -109,30 +116,40 @@ export default function Profile() {
                 <Label>{t("prof.serviceCities")}</Label>
                 <CityMultiSelect value={form.cities} onChange={(cities) => setForm({ ...form, cities })} idPrefix="profile-cities" />
               </div>
-              <div className="rounded-lg border border-border p-3">
-                <p className="mb-2 text-sm font-semibold">{t("prof.banking")}</p>
-                <div className="space-y-2">
-                  <select value={form.bank_name} onChange={(e) => setForm({ ...form, bank_name: e.target.value })} className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm" data-testid="profile-bank-name">
-                    <option value="">{t("reg.bankName")}</option>
-                    {form.bank_name && !GEORGIAN_BANKS.includes(form.bank_name) && <option value={form.bank_name}>{form.bank_name}</option>}
-                    {GEORGIAN_BANKS.map((b) => <option key={b} value={b}>{b}</option>)}
-                  </select>
-                  <Input value={form.iban} onChange={(e) => setForm({ ...form, iban: normalizeIban(e.target.value) })} placeholder={t("reg.iban")} maxLength={22} data-testid="profile-iban" />
+            </>
+          )}
+          <div className="rounded-lg border border-border p-3">
+            <p className="mb-2 text-sm font-semibold">{t("prof.banking")}</p>
+            <div className="space-y-2">
+              <select value={form.bank_name} onChange={(e) => setForm({ ...form, bank_name: e.target.value })} className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm" data-testid="profile-bank-name">
+                <option value="">{t("reg.bankName")}</option>
+                {form.bank_name && !GEORGIAN_BANKS.includes(form.bank_name) && <option value={form.bank_name}>{form.bank_name}</option>}
+                {GEORGIAN_BANKS.map((b) => <option key={b} value={b}>{b}</option>)}
+              </select>
+              <GeorgianIbanField id="profile-iban" value={form.iban} onChange={(iban) => setForm((current) => ({ ...current, iban }))} testId="profile-iban" />
+              {user.role === "supplier" && (
+                <>
                   {extraBanks.map((acc, i) => (
                     <div key={i} className="flex gap-2" data-testid={`profile-extra-bank-${i}`}>
                       <select value={acc.bank_name} onChange={(e) => setExtraBanks(extraBanks.map((a, j) => j === i ? { ...a, bank_name: e.target.value } : a))} className="h-10 w-1/2 rounded-md border border-input bg-background px-2 text-sm">
                         <option value="">{t("reg.bankName")}</option>
                         {GEORGIAN_BANKS.map((b) => <option key={b} value={b}>{b}</option>)}
                       </select>
-                      <Input value={acc.iban} onChange={(e) => setExtraBanks(extraBanks.map((a, j) => j === i ? { ...a, iban: normalizeIban(e.target.value) } : a))} placeholder={t("reg.iban")} maxLength={22} />
+                      <div className="min-w-0 flex-1">
+                        <GeorgianIbanField id={`profile-extra-iban-${i}`} value={acc.iban} onChange={(iban) => setExtraBanks(extraBanks.map((account, j) => j === i ? { ...account, iban } : account))} testId={`profile-extra-iban-input-${i}`} />
+                      </div>
                       <Button type="button" variant="outline" onClick={() => setExtraBanks(extraBanks.filter((_, j) => j !== i))}>×</Button>
                     </div>
                   ))}
                   {extraBanks.length < 4 && <Button type="button" variant="outline" size="sm" onClick={() => setExtraBanks([...extraBanks, { bank_name: "", iban: "" }])} data-testid="profile-add-bank">+ {t("reg.bankName")}</Button>}
-                </div>
-              </div>
-            </>
-          )}
+                </>
+              )}
+            </div>
+          </div>
+          <section className="space-y-2 border-t border-border pt-4" data-testid="payment-methods-settings">
+            <h2 className="text-sm font-semibold">{t("prof.paymentMethods")}</h2>
+            <CardForm />
+          </section>
           <div><Label htmlFor="ad">{user.role === "supplier" ? t("prof.warehouseAddress") : t("prof.deliveryAddress")}</Label><Textarea id="ad" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className="mt-1.5" rows={2} data-testid="profile-address" /></div>
           <Button type="submit" disabled={saving} data-testid="save-profile-btn"><Save className="mr-1.5 h-4 w-4" /> {saving ? t("common.saving") : t("prof.saveChanges")}</Button>
         </form>

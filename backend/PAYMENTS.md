@@ -51,7 +51,9 @@ merchant dashboard. The callback endpoint must be publicly reachable over
 HTTPS and accept TBC's POST containing `PaymentId`. The backend does not trust
 that callback as proof of payment: it fetches payment details from TBC and
 checks the payment ID, GEL currency, amount, and (when supplied by TBC) the
-merchant payment ID before updating the order and payout records.
+merchant payment ID before updating the buyer's order payment record. Platform
+commission is accrued separately and invoiced after distributor delivery; it
+is not withheld from checkout or written as a checkout payout.
 Allow inbound callback requests from TBC's documented IPs when your hosting
 firewall requires an allowlist: `193.104.20.44`, `193.104.20.45`,
 `185.52.80.44`, and `185.52.80.45`.
@@ -74,7 +76,7 @@ Register the callback URL in the BOG E-Commerce merchant configuration. It must
 be reachable over HTTPS. Callback requests are verified against BOG's
 `Callback-Signature` using SHA256withRSA before they are parsed. The callback
 then triggers a server-to-server receipt lookup; only the authoritative BOG
-receipt is used to update order and payout status. The lookup checks the BOG
+receipt is used to update order payment status. The lookup checks the BOG
 order ID, merchant payment ID, GEL currency, and requested amount.
 
 ## Checkout and payment status
@@ -94,6 +96,11 @@ polls the provider-specific authenticated endpoint:
 
 Both status endpoints are restricted to the retailer who initiated that
 payment. Supplier order lists do not expose unpaid bank-checkout orders.
+
+Distributor commission invoices use the configured hosted TBC or BOG checkout
+through `POST /api/invoices/{invoice_id}/pay`. The invoice stays unpaid until
+the corresponding server-to-server provider lookup confirms the exact amount
+and currency. Saved cards are never charged automatically.
 
 Official provider documentation:
 

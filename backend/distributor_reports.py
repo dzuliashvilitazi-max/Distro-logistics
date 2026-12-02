@@ -33,7 +33,7 @@ def _in_range(value, start, end) -> bool:
 def commission_state(order: dict) -> str:
     if order.get("status") == "Cancelled" or order.get("commission_status") == "Cancelled":
         return "cancelled"
-    if order.get("commission_settled") or order.get("paid_at_checkout"):
+    if order.get("commission_settled"):
         return "settled_at_checkout"
     return "invoiced" if order.get("invoice_id") else "accrued"
 

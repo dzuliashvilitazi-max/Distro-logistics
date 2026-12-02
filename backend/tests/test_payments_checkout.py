@@ -1,4 +1,4 @@
-"""Tests for sandbox payment gateway, online checkout split, smart invoicing and auto-debit."""
+"""Integration tests for card checkout, distributor commission invoices, and payment history."""
 import os
 import secrets
 from datetime import datetime
@@ -141,40 +141,10 @@ def _place_order(retailer_token, product, payment_method="cash"):
 
 
 class TestOnlineCheckout:
-    def test_online_without_verified_card_returns_400(self, ctx):
-        # Ensure retailer2 has no card
-        requests.delete(f"{API}/payments/cards", headers=_h(ctx["retailer2"]["token"]))
+    def test_simulator_only_online_method_is_rejected(self, ctx):
         prod = _get_metro_product()
         r = _place_order(ctx["retailer2"]["token"], prod, payment_method="online")
         assert r.status_code == 400, r.text
-
-    def test_online_checkout_success_splits_and_creates_payout(self, ctx):
-        # cornerstore has seeded verified card
-        prod = _get_metro_product()
-        total_expected = round(prod["price_per_unit"] * prod["moq"], 2)
-        r = _place_order(ctx["retailer"]["token"], prod, payment_method="online")
-        assert r.status_code == 200, r.text
-        data = r.json()
-        assert data["paid"] is True
-        assert abs(data["charged"] - total_expected) < 0.01
-        order = data["orders"][0]
-        assert order["paid_at_checkout"] is True
-        assert "commission_amount" in order and order["commission_amount"] > 0
-        assert "supplier_payout" in order
-        assert abs(order["supplier_payout"] - (order["total"] - order["commission_amount"])) < 0.01
-        # Payouts ledger (supplier view)
-        sup_prod_supplier_id = order["supplier_id"]
-        # Login as that supplier to see ledger
-        sup_token = ctx["metro"]["token"] if sup_prod_supplier_id == ctx["metro"]["user"]["id"] else None
-        if sup_token:
-            p = requests.get(f"{API}/payments/payouts", headers=_h(sup_token))
-            assert p.status_code == 200
-            payouts = p.json()
-            found = next((x for x in payouts if x.get("order_id") == order["id"]), None)
-            assert found is not None
-            assert abs(found["order_total"] - order["total"]) < 0.01
-            assert abs(found["commission"] - order["commission_amount"]) < 0.01
-            assert abs(found["supplier_payout"] - order["supplier_payout"]) < 0.01
 
     def test_retailer_cannot_see_payouts(self, ctx):
         r = requests.get(f"{API}/payments/payouts", headers=_h(ctx["retailer"]["token"]))
@@ -182,8 +152,7 @@ class TestOnlineCheckout:
 
     def test_frozen_supplier_rejects_order(self, ctx):
         # snacknation is seeded frozen; placing order with it (any method) should 403.
-        # NOTE: if a previous auto-debit test paid off snack's invoice, snack becomes unfrozen -
-        # in that case we re-freeze directly via mongo to validate the enforcement path.
+        # If a previous integration run settled snack's invoice, re-freeze it for this check.
         fin = requests.get(f"{API}/admin/financials", headers=_h(ctx["admin"]["token"])).json()
         snack = next((s for s in fin["suppliers"] if "snack" in s["supplier_name"].lower()), None)
         if not snack or not snack.get("frozen"):
@@ -202,18 +171,18 @@ class TestOnlineCheckout:
         snack_prod = next((p for p in prods if "snack" in (p.get("supplier_name") or "").lower() and p["stock"] > p["moq"]), None)
         if not snack_prod:
             pytest.skip("No snacknation product available")
-        r = _place_order(ctx["retailer"]["token"], snack_prod, payment_method="online")
+        r = _place_order(ctx["retailer"]["token"], snack_prod, payment_method="cash")
         assert r.status_code == 403, r.text
         # Also cash path
         r2 = _place_order(ctx["retailer"]["token"], snack_prod, payment_method="cash")
         assert r2.status_code == 403
 
 
-# ---------- Admin financials excludes paid_at_checkout from accrued ----------
+# ---------- Paid-at-checkout orders accrue commission after delivery ----------
 
-class TestFinancialsExcludesCheckout:
-    def test_checkout_collected_appears_and_not_in_accrued(self, ctx):
-        # Place one more online order
+class TestCommissionAccrualAcrossPaymentMethods:
+    @pytest.mark.parametrize("payment_method", ["cash", "bank_transfer"])
+    def test_order_is_invoiced_after_delivery_without_checkout_withholding(self, ctx, payment_method):
         prod = _get_metro_product()
         before = requests.get(f"{API}/admin/financials", headers=_h(ctx["admin"]["token"]))
         assert before.status_code == 200
@@ -223,61 +192,31 @@ class TestFinancialsExcludesCheckout:
         acc_before = metro_before["accrued_commission"]
         chk_before = metro_before.get("checkout_collected", 0)
 
-        r = _place_order(ctx["retailer"]["token"], prod, payment_method="online")
+        r = _place_order(ctx["retailer"]["token"], prod, payment_method=payment_method)
         assert r.status_code == 200
-        fee = r.json()["orders"][0]["commission_amount"]
+        order = r.json()["orders"][0]
+        assert "supplier_payout" not in order
+        supplier = next(value for value in (ctx["metro"], ctx["snack"])
+                        if value["user"]["id"] == order["supplier_id"])
+        if payment_method == "bank_transfer":
+            confirmed = requests.post(f"{API}/supplier/orders/{order['id']}/confirm-bank-transfer",
+                                     headers=_h(supplier["token"]))
+            assert confirmed.status_code == 200, confirmed.text
+        for status in ("Processing", "In Transit", "Delivered"):
+            changed = requests.put(f"{API}/orders/{order['id']}/status", headers=_h(supplier["token"]),
+                                   json={"status": status})
+            assert changed.status_code == 200, changed.text
 
         after = requests.get(f"{API}/admin/financials", headers=_h(ctx["admin"]["token"]))
         metro_after = next(s for s in after.json()["suppliers"] if "metro" in s["supplier_name"].lower())
-        # Accrued should NOT have grown by the online fee
-        assert abs(metro_after["accrued_commission"] - acc_before) < 0.01, \
-            f"accrued grew after online checkout: {acc_before} -> {metro_after['accrued_commission']}"
-        # Checkout collected should include this fee
-        assert metro_after["checkout_collected"] >= chk_before + fee - 0.01
+        active_rate = requests.get(f"{API}/admin/settings", headers=_h(ctx["admin"]["token"])).json()["fee_value"]
+        expected_fee = round(order["total"] * active_rate / 100, 2)
+        assert metro_after["accrued_commission"] >= acc_before + expected_fee - 0.01
+        assert metro_after.get("checkout_collected", 0) <= chk_before + 0.01
 
 
 # ---------- Authorization ----------
 
 class TestAuthorization:
-    def test_non_admin_auto_debit_run_403(self, ctx):
-        r = requests.post(f"{API}/admin/auto-debit/run", headers=_h(ctx["retailer"]["token"]))
-        assert r.status_code == 403
-
-    def test_cron_auto_debit_without_secret_401(self):
-        r = requests.post(f"{API}/cron/auto-debit")
-        assert r.status_code == 401
-
-    def test_cron_auto_debit_with_secret_accepted(self):
-        r = requests.post(f"{API}/cron/auto-debit",
-                          headers={"Authorization": f"Bearer {WEBHOOK_CRON_SECRET}"})
-        assert r.status_code == 200
-        assert r.json().get("accepted") is True
-
-    def test_cron_auto_debit_bad_secret_401(self):
-        r = requests.post(f"{API}/cron/auto-debit",
-                          headers={"Authorization": "Bearer wrong"})
-        assert r.status_code == 401
-
-
-# ---------- Admin auto-debit run end-to-end (SnackNation seeded overdue+card) ----------
-
-class TestAutoDebit:
-    def test_admin_run_auto_debit_pays_snacknation(self, ctx):
-        # Confirm snack has overdue invoice & frozen before
-        inv_before = requests.get(f"{API}/invoices", headers=_h(ctx["admin"]["token"]))
-        assert inv_before.status_code == 200
-        snack_invs_before = [i for i in inv_before.json() if "snack" in i["supplier_name"].lower()
-                              and i["effective_status"] != "paid"]
-
-        r = requests.post(f"{API}/admin/auto-debit/run", headers=_h(ctx["admin"]["token"]))
-        assert r.status_code == 200, r.text
-        data = r.json()
-        assert "charged" in data and "count" in data
-
-        # Verify snacknation unfrozen & invoices paid
-        fin = requests.get(f"{API}/admin/financials", headers=_h(ctx["admin"]["token"]))
-        assert fin.status_code == 200
-        snack = next((s for s in fin.json()["suppliers"] if "snack" in s["supplier_name"].lower()), None)
-        if snack and snack_invs_before:
-            # outstanding should drop to 0 (or at least decrease)
-            assert snack["outstanding"] == 0 or snack["outstanding"] < sum(i["amount"] for i in snack_invs_before)
+    def test_auto_debit_endpoints_are_removed(self):
+        assert requests.post(f"{API}/cron/auto-debit").status_code == 404

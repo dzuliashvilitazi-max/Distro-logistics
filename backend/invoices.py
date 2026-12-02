@@ -101,7 +101,7 @@ def build_invoice_pdf(inv: dict) -> bytes:
         Paragraph("თარიღები", label),
         Paragraph(f"გამოწერის თარიღი: {_text(inv.get('issue_label'))}", value),
         Paragraph(f"გადახდის ვადა: {_text(inv.get('due_label'))}", value),
-        Paragraph("გადახდის ვადა: 5 კალენდარული დღე", value),
+        Paragraph(f"სტატუსი: {_text(_invoice_status(inv))}", value),
     ]
     details = Table([[issuer, supplier, dates]], colWidths=[62 * mm, 62 * mm, 50 * mm])
     details.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP")]))
@@ -111,30 +111,46 @@ def build_invoice_pdf(inv: dict) -> bytes:
     elements.extend([details, Spacer(1, 3 * mm), payment_reference, Spacer(1, 5 * mm),
                      Paragraph("მიწოდებული შეკვეთები საანგარიშო პერიოდში", section)])
 
-    rows = [["შეკვეთის №", "მიწოდების თარიღი", "შეკვეთის ჯამი", "საკომისიო"]]
+    payment_labels = {
+        "cash": "ნაღდი", "bank_transfer": "გადარიცხვა", "consignment": "გადავადება",
+        "online": "ბარათი", "card": "ბარათი", "tbc": "TBC ბარათი", "bog": "BOG ბარათი",
+    }
+    rows = [["შეკვეთის №", "თარიღი", "გადახდა", "გაყიდვები", "დაბრუნება", "საკომ. %", "საკომისიო"]]
     for item in inv.get("line_items", []):
+        is_credit = item.get("type") == "credit_note"
+        payment_label = "კრედიტი" if is_credit else payment_labels.get(item.get("payment_method"), "სხვა")
+        rate_label = "—" if is_credit else f"{float(item.get('commission_rate') or 0):g}%"
         rows.append([
-            _text(item.get("order_no")), _text(item.get("date")),
-            _gel(item.get("order_total")), _gel(item.get("commission")),
+            _text(item.get("order_no")), _text(item.get("date")), payment_label,
+            _gel(item.get("order_total")), _gel(item.get("returned_amount")),
+            rate_label, _gel(item.get("commission")),
         ])
-    rows.append(["", "", "გადასახდელი ჯამი", _gel(inv.get("amount"))])
-    table = Table(rows, colWidths=[48 * mm, 43 * mm, 42 * mm, 39 * mm], repeatRows=1)
+    table = Table(rows, colWidths=[25 * mm, 22 * mm, 26 * mm, 25 * mm, 22 * mm, 20 * mm, 25 * mm], repeatRows=1)
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), TEAL),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
         ("FONTNAME", (0, 0), (-1, -1), FONT_NAME),
-        ("FONTSIZE", (0, 0), (-1, -1), 8),
-        ("ALIGN", (2, 0), (-1, -1), "RIGHT"),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, LIGHT]),
-        ("LINEBELOW", (0, 1), (-1, -2), 0.3, colors.HexColor("#e5e7eb")),
-        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#ecfdf5")),
-        ("FONTNAME", (2, -1), (-1, -1), FONT_NAME),
-        ("TEXTCOLOR", (3, -1), (3, -1), TEAL),
-        ("FONTSIZE", (2, -1), (-1, -1), 9),
+        ("FONTSIZE", (0, 0), (-1, -1), 7),
+        ("ALIGN", (3, 0), (-1, -1), "RIGHT"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, LIGHT]),
+        ("LINEBELOW", (0, 1), (-1, -1), 0.3, colors.HexColor("#e5e7eb")),
         ("TOPPADDING", (0, 0), (-1, -1), 5),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
     ]))
-    elements.extend([table, Spacer(1, 7 * mm), Paragraph("გადახდის პირობები", section)])
+    totals = Table([
+        [Paragraph("ჯამური გაყიდვები", value), Paragraph(_gel(inv.get("total_sales")), right)],
+        [Paragraph("დაბრუნებული თანხა", value), Paragraph(_gel(inv.get("returned_sales")), right)],
+        [Paragraph("საკომისიოს დასაანგარიშებელი გაყიდვები", value), Paragraph(_gel(inv.get("commissionable_sales")), right)],
+        [Paragraph("დარიცხული საკომისიო", value), Paragraph(_gel(inv.get("gross_commission")), right)],
+        [Paragraph("დაბრუნების კორექტირება", value), Paragraph(_gel(-float(inv.get("credit_adjustment", 0) or 0)), right)],
+        [Paragraph("გადასახდელი საკომისიო", ParagraphStyle("commissionTotalLabel", parent=value, textColor=TEAL)),
+         Paragraph(_gel(inv.get("amount")), ParagraphStyle("commissionTotalValue", parent=right, textColor=TEAL))],
+    ], colWidths=[45 * mm, 35 * mm], hAlign="RIGHT")
+    totals.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                                ("LINEABOVE", (0, -1), (-1, -1), 0.6, TEAL)]))
+    elements.extend([table, Spacer(1, 3 * mm), totals, Spacer(1, 7 * mm), Paragraph("გადახდის პირობები", section)])
     terms = (
         f"საკომისიოს ინვოისი უნდა გადაიხადოთ გამოწერიდან 5 კალენდარული დღის განმავლობაში, "
         f"არაუგვიანეს {_text(inv.get('due_label'))}. ჩარიცხეთ {_gel(inv.get('amount'))} "
@@ -153,6 +169,11 @@ def build_invoice_pdf(inv: dict) -> bytes:
     ])
     doc.build(elements, onFirstPage=_set_pdf_language, onLaterPages=_set_pdf_language)
     return buf.getvalue()
+
+
+def _invoice_status(inv: dict) -> str:
+    status = inv.get("effective_status") or inv.get("status") or "pending"
+    return {"paid": "გადახდილია", "pending": "გადასახდელი", "overdue": "ვადაგადაცილებული"}.get(status, status)
 
 
 INVOICE_VALIDITY_NOTE = "ინვოისი ძალაშია 3 სამუშაო დღის განმავლობაში."

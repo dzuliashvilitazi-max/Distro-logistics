@@ -16,7 +16,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import StoreOfferPrice from "@/components/StoreOfferPrice";
 
-const PAY_ICON = { cash: Banknote, card: CreditCard, consignment: FileClock, bank_transfer: Banknote };
+const PAY_ICON = { cash: Banknote, tbc: CreditCard, bog: CreditCard, consignment: FileClock, bank_transfer: Banknote };
 
 export default function Cart() {
   const { items, updateQty, refreshProducts, removeItem, clear } = useCart();
@@ -29,9 +29,8 @@ export default function Cart() {
     .join(", ");
   const [notes, setNotes] = useState("");
   const [deliveryWindow, setDeliveryWindow] = useState("9am - 12pm");
-  const [payment, setPayment] = useState(user.card_verified ? "online" : "cash");
-  const [cards, setCards] = useState([]);
-  const [cardId, setCardId] = useState(null);
+  const [payment, setPayment] = useState("cash");
+  const [bankProvider, setBankProvider] = useState("");
   const [recentOrders, setRecentOrders] = useState([]);
   const [placing, setPlacing] = useState(false);
   const [refreshingPrices, setRefreshingPrices] = useState(items.length > 0);
@@ -72,13 +71,13 @@ export default function Cart() {
   }, [productIdsKey, refreshCartPrices]);
 
   useEffect(() => {
-    api.get("/payments/cards").then((r) => {
-      const list = r.data.cards || [];
-      setCards(list);
-      setCardId((cur) => (list.some((c) => c.id === cur) ? cur : list[0]?.id || null));
-      if (!list.length) setPayment((p) => (p === "online" ? "cash" : p));
-    }).catch(() => {});
+    let active = true;
+    api.get("/settings").then(({ data }) => {
+      if (active) setBankProvider(["tbc", "bog"].includes(data.payment_provider) ? data.payment_provider : "");
+    }).catch(() => { if (active) setBankProvider(""); });
+    return () => { active = false; };
   }, []);
+
   const lines = useMemo(() => items.map((i) => ({ ...i, unit: tierPrice(i, i.quantity), subtotal: tierPrice(i, i.quantity) * i.quantity })), [items]);
   const total = lines.reduce((s, l) => s + l.subtotal, 0);
   const pricesReady = !refreshingPrices && !priceRefreshError && unavailableProductIds.length === 0;
@@ -123,8 +122,14 @@ export default function Cart() {
         items: lines.map((l) => ({ product_id: l.product_id, name: l.name, image: l.image, supplier_id: l.supplier_id, quantity: l.quantity, unit_price: l.unit })),
         delivery_address: address, notes, delivery_window: deliveryWindow, payment_method: payment,
         branch_id: activeBranch?.id,
-        ...(payment === "online" ? { card_id: cardId } : {}),
       };
+      if (["tbc", "bog"].includes(payment)) {
+        const { data } = await api.post(`/payments/${payment}/checkout`, payload, {
+          headers: { "Idempotency-Key": crypto.randomUUID() },
+        });
+        window.location.assign(data.redirect_url);
+        return;
+      }
       const { data } = await api.post("/orders", payload);
       clear();
       if (payment === "bank_transfer") {
@@ -239,18 +244,7 @@ export default function Cart() {
             <div>
               <Label>{t("checkout.paymentMethod")}</Label>
               <div className="mt-1.5 space-y-2" data-testid="payment-method-group">
-                {cards.map((c) => {
-                  const active = payment === "online" && cardId === c.id;
-                  return (
-                    <button type="button" key={c.id} onClick={() => { setPayment("online"); setCardId(c.id); }} data-testid={`payment-option-card-${c.id}`}
-                      className={cn("flex w-full items-center gap-3 rounded-lg border-2 px-3 py-2.5 text-left transition-colors duration-200", active ? "border-primary bg-primary/5" : "border-border hover:border-primary/40")}>
-                      <CreditCard className={cn("h-5 w-5 shrink-0", active ? "text-primary" : "text-muted-foreground")} />
-                      <span className="text-sm font-medium">გადაიხადე ბარათით - {(c.brand || "card").toUpperCase()} ••••{c.last4}{c.exp ? ` · ${c.exp}` : ""}</span>
-                      <span className={cn("ml-auto h-4 w-4 rounded-full border-2", active ? "border-primary bg-primary" : "border-muted-foreground")} />
-                    </button>
-                  );
-                })}
-                {PAYMENT_METHODS.filter((m) => m !== "card").map((m) => {
+                {PAYMENT_METHODS.filter((method) => !["tbc", "bog"].includes(method) || method === bankProvider).map((m) => {
                   const Icon = PAY_ICON[m];
                   const active = payment === m;
                   return (
@@ -270,7 +264,7 @@ export default function Cart() {
               {priceRefreshError && <p className="mb-2 text-sm text-rose-500" role="alert">{priceRefreshError}<Button type="button" size="sm" variant="outline" className="ml-2" onClick={refreshCartPrices}>ხელახლა ცდა</Button></p>}
               {refreshingPrices && <p className="mb-2 text-xs text-muted-foreground" role="status">მიმდინარე ფასები ახლდება...</p>}
               <div className="flex items-center justify-between text-sm text-muted-foreground"><span>{t("checkout.items")}</span><span>{lines.length}</span></div>
-              {groups.length > 1 && <p className="mt-1 text-xs text-muted-foreground" data-testid="split-notice">შეკვეთა ავტომატურად გაიყოფა {groups.length} დისტრიბუტორზე — თითოეულს ექნება საკუთარი ინვოისი და თანხა.</p>}
+              {groups.length > 1 && <p className="mt-1 text-xs text-muted-foreground" data-testid="multi-distributor-notice">კალათა შეიცავს {groups.length} დისტრიბუტორის პროდუქტებს; თითოეულს ცალკე შეკვეთა გაეგზავნება.</p>}
               <div className="mt-2 flex items-center justify-between"><span className="text-base font-semibold">{t("checkout.orderTotal")}</span><span className="text-2xl font-extrabold" data-testid="cart-total">{pricesReady ? `₾${total.toFixed(2)}` : "—"}</span></div>
             </div>
             <Button className="h-12 w-full text-base" onClick={checkout} disabled={placing || refreshingPrices || Boolean(priceRefreshError) || unavailableProductIds.length > 0} data-testid="place-order-btn">

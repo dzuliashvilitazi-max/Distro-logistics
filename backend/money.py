@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 CENT = Decimal("0.01")
 ZERO = Decimal("0.00")
 PLATFORM_TZ = ZoneInfo("Asia/Tbilisi")  # day/month boundaries for every report and export
-DEFAULT_COMMISSION_RATE = Decimal("5")  # percent, used only when an order has no recorded fee
+DEFAULT_COMMISSION_RATE = Decimal("3")  # percent, used only when an order has no recorded fee
 
 
 class MoneyError(ValueError):
@@ -88,7 +88,8 @@ def order_gross_fee(order: dict) -> Decimal:
     for field in ("commission_amount", "service_fee"):
         if order.get(field) is not None:
             return q(order[field])
-    return percent_of(order.get("total"), DEFAULT_COMMISSION_RATE)
+    rate = order.get("commission_rate", order.get("fee_value", DEFAULT_COMMISSION_RATE))
+    return percent_of(order.get("total"), rate)
 
 
 def order_fee(order: dict) -> Decimal:

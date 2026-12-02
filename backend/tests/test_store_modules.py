@@ -4,10 +4,24 @@ import hashlib
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
+
+
+def test_georgian_iban_validation_normalizes_and_checks_mod97():
+    assert server._validate_iban("ge29 nb0000000101904917") == "GE29NB0000000101904917"
+
+
+@pytest.mark.parametrize("iban", [
+    "", "US29NB0000000101904917", "GE29N10000000101904917",
+    "GE29NB0000000101904918", "GE29NB00000001019049!7",
+])
+def test_georgian_iban_validation_rejects_missing_or_invalid_values(iban):
+    with pytest.raises(server.HTTPException):
+        server._validate_iban(iban)
 
 
 def _value(document, key):
@@ -270,6 +284,18 @@ def test_profile_email_updates_independently_and_checks_uniqueness(monkeypatch):
         assert login.status_code == 403
         assert login.json()["detail"] == "EMAIL_NOT_VERIFIED"
         assert verification_emails == ["newowner@example.com"]
+    finally:
+        server.app.dependency_overrides.pop(server.get_current_user, None)
+
+
+def test_profile_rejects_invalid_iban_change(monkeypatch):
+    user = {"id": "store-1", "role": "retailer", "business_name": "Store", "email": "owner@example.com"}
+    client, db = _install(monkeypatch, user)
+    try:
+        response = client.put("/api/profile", json={"iban": "GE29NB0000000101904918"})
+
+        assert response.status_code == 422
+        assert db.users.rows[0].get("iban") is None
     finally:
         server.app.dependency_overrides.pop(server.get_current_user, None)
 

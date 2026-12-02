@@ -139,7 +139,7 @@ class TestInvoicePDF:
 
 # ---------- freeze enforcement: retailer blocked from frozen supplier ----------
 class TestFreezeOnOrderPlacement:
-    def test_order_rejected_while_frozen_then_succeeds_after_paid(self, admin, suppliers, retailers):
+    def test_order_remains_blocked_until_provider_confirms_invoice_payment(self, admin, suppliers, retailers):
         snack_id = suppliers["snack"]["user"]["id"]
         # find a snack product
         pr = requests.get(f"{API}/products", params={"supplier_id": snack_id}, timeout=30)
@@ -165,24 +165,21 @@ class TestFreezeOnOrderPlacement:
                            json=order_payload, timeout=30)
         assert r1.status_code == 403, f"expected 403 while frozen, got {r1.status_code} {r1.text}"
 
-        # Admin marks the overdue invoice paid
+        # Admin reconciliation cannot mark an invoice paid without provider confirmation.
         overdue = next(i for i in snack_row["invoices"] if i["effective_status"] == "overdue")
         mr = requests.put(f"{API}/admin/invoices/{overdue['id']}/paid",
                           headers=_h(admin["tok"]), timeout=30)
-        assert mr.status_code == 200, mr.text
-        assert mr.json()["status"] == "paid"
+        assert mr.status_code == 409, mr.text
 
-        # confirm unfreeze
+        # The distributor remains frozen and new orders stay blocked.
         fin2 = requests.get(f"{API}/admin/financials", headers=_h(admin["tok"]), timeout=30).json()
         snack_row2 = next(r for r in fin2["suppliers"] if r["supplier_id"] == snack_id)
-        assert snack_row2["frozen"] is False
+        assert snack_row2["frozen"] is True
 
-        # Retry order — expect 200
+        # Retry order — provider confirmation is still pending.
         r2 = requests.post(f"{API}/orders", headers=_h(retailers["corner"]["tok"]),
                            json=order_payload, timeout=30)
-        assert r2.status_code == 200, f"expected 200 after unfreeze, got {r2.status_code} {r2.text}"
-        orders = r2.json()["orders"]
-        assert orders and orders[0]["supplier_id"] == snack_id
+        assert r2.status_code == 403, r2.text
         # store order_no for next tests via class attribute
         TestFreezeOnOrderPlacement.pending_order_id = orders[0]["id"]
 
@@ -231,7 +228,7 @@ class TestSupplierFreezeOnStatusUpdate:
         reproducible: there's no second overdue invoice. Mark this test as expected behavior
         validation only by inspecting code path - skip if can't force freeze."""
         pytest.skip("No API path to re-freeze a supplier without DB mutation; "
-                    "freeze-block code path is validated by test_order_rejected_while_frozen_then_succeeds_after_paid.")
+                    "freeze-block code path is validated by test_order_remains_blocked_until_provider_confirms_invoice_payment.")
 
 
 # ---------- remind endpoint ----------
