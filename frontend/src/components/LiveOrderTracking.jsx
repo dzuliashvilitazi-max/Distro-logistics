@@ -109,8 +109,8 @@ export default function LiveOrderTracking({ order }) {
       <div className="relative h-48 w-full sm:h-56">
         <MapContainer center={center} zoom={12} scrollWheelZoom={false} dragging className="h-full w-full">
           <TileLayer
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
-            url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
+            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
           />
           {driver && <Marker position={[driver.lat, driver.lon]} icon={locationIcon("D", "route-marker-origin")} />}
           {destination && <Marker position={[destination.lat, destination.lon]} icon={locationIcon("S", "route-marker")} />}

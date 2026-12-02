@@ -354,8 +354,8 @@ export default function LiveDriverMap() {
       <div className="relative h-[300px] w-full sm:h-[390px]">
         <MapContainer center={FALLBACK_CENTER} zoom={11} scrollWheelZoom className="h-full w-full">
           <TileLayer
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
-            url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
+            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
           />
           {locatedDrivers.map((driver) => (
             <Marker key={driver.route_id || driver.driver_id} position={[driver.driver_location.lat, driver.driver_location.lon]} icon={driverIcon()}>
