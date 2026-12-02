@@ -53,13 +53,25 @@ export default function Catalog() {
   const [pendingIds, setPendingIds] = useState([]);
   const [categoryImages, setCategoryImages] = useState({});
   const [approvedIds, setApprovedIds] = useState([]);
+  const [connectionAccess, setConnectionAccess] = useState({});
   useEffect(() => {
+    let active = true;
+    const refreshConnections = () => {
     api.get("/connections/mine")
       .then(({ data }) => {
+        if (!active) return;
+        setConnectionAccess(Object.fromEntries(data.map((connection) => [connection.distributor_id, connection])));
         setPendingIds(data.filter((c) => c.status === "PENDING").map((c) => c.distributor_id));
         setApprovedIds(data.filter((c) => c.status === "APPROVED").map((c) => c.distributor_id));
       })
       .catch(() => {});
+    };
+    refreshConnections();
+    const timer = window.setInterval(refreshConnections, 30000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, []);
   const { addItem } = useCart();
 
@@ -208,6 +220,10 @@ export default function Catalog() {
     packageSize,
     inStockOnly,
   }), [products, search, priceSort, packageType, packageSize, inStockOnly]);
+  const selectedConnection = selectedDistributor ? connectionAccess[selectedDistributor.id] : null;
+  const selectedBlock = selectedConnection?.order_blocked
+    ? selectedConnection
+    : products.find((product) => product.supplier_id === selectedDistributor?.id && product.order_blocked);
   const requestConnection = async (distributorId) => {
     try {
       await api.post("/connections/request", { distributor_id: distributorId });
@@ -323,6 +339,11 @@ export default function Catalog() {
               : <Button size="sm" onClick={() => requestConnection(selectedDistributor.id)} data-testid="vendor-connect">🔗 დისტრიბუტორთან დაკავშირება</Button>
           )}
         </div>
+        {selectedBlock && <div role="alert" className="mb-4 rounded-lg border border-rose-500/30 bg-rose-500/5 p-4 text-sm" data-testid="distributor-order-blocked">
+          <p className="font-semibold text-rose-500">შეკვეთები ამ დისტრიბუტორთან დროებით შეზღუდულია.</p>
+          <p className="mt-1 text-muted-foreground">მიზეზი: {selectedBlock.order_blocked_reason || selectedBlock.order_block_reason || "—"}</p>
+          {Number(selectedBlock.order_blocked_debt_amount || 0) > 0 && <p className="mt-1 text-muted-foreground">გაყინვისას დასაფარი დავალიანება: ₾{Number(selectedBlock.order_blocked_debt_amount).toFixed(2)}</p>}
+        </div>}
         {loadingProducts ? <p className="py-10 text-center text-sm text-muted-foreground">{t("catalog.loading")}</p>
           : filteredProducts.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border py-20 text-center">
@@ -332,7 +353,11 @@ export default function Catalog() {
           ) : (
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {filteredProducts.map((p) => {
-                const canOrder = approvedIds.includes(p.supplier_id);
+                const storeConnection = connectionAccess[p.supplier_id];
+                const orderBlocked = Boolean(p.order_blocked || storeConnection?.order_blocked);
+                const blockReason = p.order_block_reason || storeConnection?.order_blocked_reason;
+                const blockDebt = p.order_blocked_debt_amount ?? storeConnection?.order_blocked_debt_amount;
+                const canOrder = approvedIds.includes(p.supplier_id) && !orderBlocked;
                 const isPending = pendingIds.includes(p.supplier_id);
                 return (
                   <div key={p.id} data-testid={`product-card-${p.id}`} className="group flex h-full min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-border bg-card transition-all duration-200 hover:border-primary/40 hover:shadow-lg">
@@ -363,9 +388,10 @@ export default function Catalog() {
                       </div>
                       <div className="mt-auto flex flex-col gap-2 pt-4">
                         <Button className="w-full" disabled={!canOrder || p.stock <= 0} onClick={() => setSelected(p)} data-testid={`order-product-${p.id}`}>
-                          {canOrder ? t("catalog.addToCart") : isPending ? t("catalog.connectionPending") : t("catalog.requestConnection")}
+                          {orderBlocked ? "შეკვეთა შეზღუდულია" : canOrder ? t("catalog.addToCart") : isPending ? t("catalog.connectionPending") : t("catalog.requestConnection")}
                         </Button>
-                        {!canOrder && <p className="text-center text-[11px] text-muted-foreground">{t("catalog.connectionRequired")}</p>}
+                        {orderBlocked ? <p className="text-center text-[11px] text-rose-500">{blockReason || "მაღაზიის შეკვეთები გაყინულია"}{Number(blockDebt || 0) > 0 ? ` · ₾${Number(blockDebt).toFixed(2)}` : ""}</p>
+                          : !canOrder && <p className="text-center text-[11px] text-muted-foreground">{t("catalog.connectionRequired")}</p>}
                         {canOrder && (
                           <Button className="h-auto w-full whitespace-normal py-2 text-center text-xs" variant="outline" onClick={() => setNegotiatingProduct(p)} data-testid={`negotiate-price-${p.id}`}>
                             სპეციალური ფასის მოთხოვნა / შევაჭრება

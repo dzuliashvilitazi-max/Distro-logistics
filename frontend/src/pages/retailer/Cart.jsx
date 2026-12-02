@@ -63,6 +63,14 @@ export default function Cart() {
     setPlacing(true);
     try {
       const { data: connections } = await api.get("/connections/mine");
+      const blockedConnection = connections.find((connection) => connection.order_blocked
+        && lines.some((line) => line.supplier_id === connection.distributor_id));
+      if (blockedConnection) {
+        const debt = Number(blockedConnection.order_blocked_debt_amount || 0);
+        toast.error(`შეკვეთა დაბლოკილია: ${blockedConnection.order_blocked_reason || "დისტრიბუტორთან კავშირი გაყინულია"}${debt > 0 ? ` · დასაფარი ₾${debt.toFixed(2)}` : ""}`);
+        navigate("/catalog");
+        return;
+      }
       const approvedDistributors = new Set(
         connections.filter((connection) => connection.status === "APPROVED")
           .map((connection) => connection.distributor_id),

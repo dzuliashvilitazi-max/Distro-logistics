@@ -59,6 +59,8 @@ from migrations import migrate_product_media, migrate_store_branches, migrate_st
 from payments import validate_card, gen_token, simulate_hold, simulate_charge, CardError
 from waybills import build_waybill_html
 import web_push
+import sms_service
+import sms_service
 from tbc_gateway import TBCGatewayError, credentials_override as tbc_credentials, create_payment as create_tbc_payment, get_payment as get_tbc_payment, validate_configuration as validate_tbc_configuration
 from bog_gateway import BOGGatewayError, credentials_override as bog_credentials, callback_url as bog_callback_url, create_order as create_bog_order, get_order as get_bog_order, validate_configuration as validate_bog_configuration, verify_callback_signature
 
@@ -1077,6 +1079,30 @@ class DriverLocationIn(BaseModel):
 class StoreCreditTermsIn(BaseModel):
     credit_limit: float = Field(ge=0, le=100000000)
     payment_due_days: int = Field(ge=1, le=365)
+
+class StoreOrderBlockIn(BaseModel):
+    reason_code: str = Field(min_length=1, max_length=24)
+    reason: str = Field(min_length=3, max_length=500)
+
+    @field_validator("reason_code")
+    @classmethod
+    def validate_reason_code(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"debt", "overdue", "other"}:
+            raise ValueError("Reason must be debt, overdue, or other.")
+        return value
+
+class StoreOrderBlockIn(BaseModel):
+    reason_code: str = Field(min_length=1, max_length=24)
+    reason: str = Field(min_length=3, max_length=500)
+
+    @field_validator("reason_code")
+    @classmethod
+    def validate_reason_code(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"debt", "overdue", "other"}:
+            raise ValueError("Reason must be debt, overdue, or other.")
+        return value
 
 class OrderPaymentIn(BaseModel):
     amount: float = Field(gt=0, le=100000000)
@@ -2797,9 +2823,14 @@ async def _apply_partner_pricing(products: List[dict], store_id: str) -> List[di
     """Expose list prices to all stores; apply private terms only after approval."""
     connections = await db.store_distributor_connections.find(
         {"store_id": store_id},
-        {"_id": 0, "distributor_id": 1, "status": 1, "discount_percent": 1},
+        {"_id": 0, "distributor_id": 1, "status": 1, "discount_percent": 1,
+         "order_blocked": 1, "order_blocked_reason": 1, "order_blocked_reason_code": 1,
+         "order_blocked_debt_amount": 1},
     ).to_list(5000)
     connection_status = {c["distributor_id"]: c.get("status") for c in connections}
+    order_blocks = {
+        c["distributor_id"]: c for c in connections if c.get("status") == "APPROVED" and c.get("order_blocked")
+    }
     approved = {
         c["distributor_id"]: moneylib.dec(c.get("discount_percent") or 0)
         for c in connections if c.get("status") == "APPROVED"
@@ -2831,6 +2862,7 @@ async def _apply_partner_pricing(products: List[dict], store_id: str) -> List[di
             product["isLocked"] = False
             product["can_order"] = False
             product["connection_status"] = connection_status.get(distributor_id)
+            product["order_blocked"] = False
             continue
         base_price = moneylib.q(product.get("price_per_unit") or 0)
         offer = offers.get((distributor_id, product["id"]))
@@ -2869,9 +2901,15 @@ async def _apply_partner_pricing(products: List[dict], store_id: str) -> List[di
         product["base_price"] = moneylib.as_json(base_price)
         product["price"] = moneylib.as_json(price)
         product["price_per_unit"] = moneylib.as_json(price)
-        product["isLocked"] = False
-        product["can_order"] = True
+        block = order_blocks.get(distributor_id)
+        product["isLocked"] = bool(block)
+        product["can_order"] = not bool(block)
         product["connection_status"] = "APPROVED"
+        product["order_blocked"] = bool(block)
+        if block:
+            product["order_block_reason"] = block.get("order_blocked_reason", "")
+            product["order_block_reason_code"] = block.get("order_blocked_reason_code", "")
+            product["order_blocked_debt_amount"] = block.get("order_blocked_debt_amount", 0)
     for product in products:
         product.pop("applied_return_ids", None)
     return products
@@ -2883,9 +2921,20 @@ async def require_approved_distributor_connections(store_id: str, distributor_id
         return
     rows = await db.store_distributor_connections.find(
         {"store_id": store_id, "distributor_id": {"$in": list(required)}, "status": "APPROVED"},
-        {"_id": 0, "distributor_id": 1},
+        {"_id": 0, "distributor_id": 1, "order_blocked": 1, "order_blocked_reason": 1,
+         "order_blocked_debt_amount": 1},
     ).to_list(len(required))
     approved = {row["distributor_id"] for row in rows}
+    blocked = [row for row in rows if row.get("order_blocked")]
+    if blocked:
+        raise HTTPException(403, {
+            "code": "DISTRIBUTOR_ORDERS_FROZEN",
+            "message": "Ordering from this distributor is temporarily blocked for this store.",
+            "distributors": [{
+                "id": row["distributor_id"], "reason": row.get("order_blocked_reason", ""),
+                "debt_amount": row.get("order_blocked_debt_amount", 0),
+            } for row in blocked],
+        })
     missing = sorted(required - approved)
     if missing:
         raise HTTPException(403, {
@@ -3515,6 +3564,7 @@ async def create_price_negotiation(body: PriceNegotiationIn, user: dict = Depend
     )
     if not connection:
         raise HTTPException(403, "An approved distributor connection is required to negotiate prices")
+    await require_approved_distributor_connections(store_id, [distributor_id])
     product = await db.products.find_one(
         {"id": body.product_id, "supplier_id": distributor_id}, {"_id": 0, "name": 1},
     )
@@ -5795,6 +5845,176 @@ async def supplier_credit_accounts(
     return accounts
 
 
+async def _supplier_store_management_snapshot(distributor_id: str, retailer_id: str) -> dict:
+    connection = await db.store_distributor_connections.find_one({
+        "store_id": retailer_id, "distributor_id": distributor_id, "status": "APPROVED",
+    }, {"_id": 0})
+    if not connection:
+        raise HTTPException(404, "Approved store connection not found.")
+    store = await db.users.find_one(
+        {"id": retailer_id, "role": "retailer"},
+        {"_id": 0, "id": 1, "name": 1, "business_name": 1, "email": 1, "phone": 1, "city": 1, "address": 1},
+    )
+    if not store:
+        raise HTTPException(404, "Store not found.")
+    orders = await db.orders.find({
+        "supplier_id": distributor_id, "retailer_id": retailer_id, "external_order": {"$ne": True},
+    }, {"_id": 0}).sort("created_at", -1).to_list(5000)
+    terms = await db.credit_terms.find_one(
+        {"supplier_id": distributor_id, "retailer_id": retailer_id}, {"_id": 0},
+    ) or {}
+    now = datetime.now(timezone.utc)
+    delivered_orders = [order for order in orders if order.get("status") == "Delivered"]
+    due_orders = []
+    overdue_balance = moneylib.ZERO
+    for order in delivered_orders:
+        view = finance_order_view(order, terms, now=now)
+        balance = moneylib.q(view.get("balance_due", 0) or 0)
+        if balance <= 0:
+            continue
+        overdue = view.get("payment_status") == "overdue"
+        if overdue:
+            overdue_balance += balance
+        due_orders.append({
+            "id": order["id"], "order_no": order.get("order_no", ""),
+            "balance_due": moneylib.as_json(balance), "payment_due_date": view.get("payment_due_date"),
+            "payment_status": view.get("payment_status"), "overdue": overdue,
+        })
+
+    turnover = moneylib.total_sum(
+        order.get("total", 0) for order in orders if order.get("status") not in {"Cancelled", "Rejected"}
+    )
+    return {
+        "store": store,
+        "connection": {
+            "id": connection["id"], "status": connection.get("status"),
+            "created_at": connection.get("created_at"), "updated_at": connection.get("updated_at"),
+            "discount_percent": float(connection.get("discount_percent") or 0),
+            "order_blocked": bool(connection.get("order_blocked")),
+            "order_blocked_reason": connection.get("order_blocked_reason", ""),
+            "order_blocked_reason_code": connection.get("order_blocked_reason_code", ""),
+            "order_blocked_debt_amount": connection.get("order_blocked_debt_amount", 0),
+            "order_blocked_at": connection.get("order_blocked_at"),
+            "order_unblocked_at": connection.get("order_unblocked_at"),
+            "last_order_block_reason": connection.get("last_order_block_reason", ""),
+            "order_block_history": connection.get("order_block_history", []),
+            "last_status_sms_status": connection.get("last_status_sms_status", ""),
+            "last_status_sms_at": connection.get("last_status_sms_at"),
+        },
+        "statistics": {
+            "order_count": len(orders),
+            "active_order_count": sum(order.get("status") in {"Processing", "In Transit"} for order in orders),
+            "delivered_order_count": len(delivered_orders),
+            "turnover": moneylib.as_json(turnover),
+            "first_order_at": min((order.get("created_at", "") for order in orders), default=None),
+            "last_order_at": orders[0].get("created_at") if orders else None,
+        },
+        "credit": {
+            "credit_limit": moneylib.as_json(moneylib.q(terms.get("credit_limit", 0) or 0)),
+            "payment_due_days": int(terms.get("payment_due_days", 14) or 14),
+            "outstanding_balance": moneylib.as_json(moneylib.total_sum(
+                order_payment_totals(order)[1] for order in delivered_orders
+            )),
+            "overdue_balance": moneylib.as_json(overdue_balance),
+            "overdue_order_count": sum(item["overdue"] for item in due_orders),
+            "due_orders": due_orders,
+        },
+        "recent_orders": [finance_order_view(order, terms, now=now) for order in orders[:10]],
+    }
+
+
+async def _notify_store_order_access_change(
+    distributor_id: str, store: dict, connection_id: str, message: str, event: str,
+) -> dict:
+    try:
+        await notify(store["id"], message, "distributor_order_access", distributor_id=distributor_id)
+    except Exception:
+        logger.exception("Could not create in-app store order-access notification.")
+    try:
+        sms_result = await sms_service.send_sms(store.get("phone", ""), message)
+    except Exception:
+        logger.exception("Store status SMS adapter raised unexpectedly.")
+        sms_result = {"status": "failed", "error": "adapter_error"}
+    try:
+        await db.store_distributor_connections.update_one(
+            {"id": connection_id, "distributor_id": distributor_id},
+            {"$set": {"last_status_sms_status": sms_result["status"],
+                      "last_status_sms_at": now_iso(), "last_status_sms_event": event}},
+        )
+    except Exception:
+        logger.exception("Could not save store status SMS delivery result.")
+    return sms_result
+
+
+@api.get("/supplier/stores/{retailer_id}/management")
+async def get_supplier_store_management(retailer_id: str, user: dict = Depends(require_role("supplier"))):
+    distributor_id = _require_distributor_owner(user)
+    return await _supplier_store_management_snapshot(distributor_id, retailer_id)
+
+
+@api.post("/supplier/stores/{retailer_id}/freeze")
+async def freeze_supplier_store(
+    retailer_id: str, body: StoreOrderBlockIn, user: dict = Depends(require_role("supplier")),
+):
+    distributor_id = _require_distributor_owner(user)
+    snapshot = await _supplier_store_management_snapshot(distributor_id, retailer_id)
+    connection = snapshot["connection"]
+    if connection["order_blocked"]:
+        raise HTTPException(409, "Store ordering is already frozen for this distributor.")
+    now = now_iso()
+    history_entry = {
+        "action": "frozen", "reason_code": body.reason_code, "reason": body.reason.strip(),
+        "at": now, "by": user.get("id", ""),
+    }
+    result = await db.store_distributor_connections.update_one(
+        {"id": connection["id"], "distributor_id": distributor_id, "status": "APPROVED",
+         "order_blocked": {"$ne": True}},
+        {"$set": {"order_blocked": True, "order_blocked_reason_code": body.reason_code,
+                   "order_blocked_reason": body.reason.strip(), "order_blocked_debt_amount": snapshot["credit"]["outstanding_balance"],
+                   "order_blocked_at": now, "order_blocked_by": user.get("id", ""), "updated_at": now},
+         "$push": {"order_block_history": {"$each": [history_entry], "$slice": -20}}},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(409, "Store connection changed; reload and try again.")
+    message = (f"{user.get('business_name', 'დისტრიბუტორმა')} დროებით შეაჩერა შეკვეთების მიღება. "
+               f"მიზეზი: {body.reason.strip()}")
+    sms_result = await _notify_store_order_access_change(
+        distributor_id, snapshot["store"], connection["id"], message, "frozen",
+    )
+    return {"ok": True, "order_blocked": True, "sms": sms_result}
+
+
+@api.post("/supplier/stores/{retailer_id}/activate")
+async def activate_supplier_store(retailer_id: str, user: dict = Depends(require_role("supplier"))):
+    distributor_id = _require_distributor_owner(user)
+    snapshot = await _supplier_store_management_snapshot(distributor_id, retailer_id)
+    connection = snapshot["connection"]
+    if not connection["order_blocked"]:
+        raise HTTPException(409, "Store ordering is already active for this distributor.")
+    if moneylib.q(snapshot["credit"]["overdue_balance"]) > 0:
+        raise HTTPException(409, {
+            "code": "OVERDUE_BALANCE_REMAINS",
+            "message": "Settle the overdue balance before reactivating store orders.",
+            "overdue_balance": snapshot["credit"]["overdue_balance"],
+        })
+    now = now_iso()
+    history_entry = {"action": "activated", "at": now, "by": user.get("id", "")}
+    result = await db.store_distributor_connections.update_one(
+        {"id": connection["id"], "distributor_id": distributor_id, "status": "APPROVED", "order_blocked": True},
+        {"$set": {"order_blocked": False, "last_order_block_reason": connection["order_blocked_reason"],
+                   "order_unblocked_at": now, "updated_at": now},
+         "$unset": {"order_blocked_debt_amount": ""},
+         "$push": {"order_block_history": {"$each": [history_entry], "$slice": -20}}},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(409, "Store connection changed; reload and try again.")
+    message = f"{user.get('business_name', 'დისტრიბუტორმა')} განაახლა შეკვეთების მიღება. მაღაზია კვლავ აქტიურია."
+    sms_result = await _notify_store_order_access_change(
+        distributor_id, snapshot["store"], connection["id"], message, "activated",
+    )
+    return {"ok": True, "order_blocked": False, "sms": sms_result}
+
+
 @api.put("/supplier/stores/{retailer_id}/credit")
 async def update_store_credit_terms(
     retailer_id: str,
@@ -5805,12 +6025,19 @@ async def update_store_credit_terms(
     if user.get("supplier_access_role", "global_admin") != "global_admin":
         raise HTTPException(403, "Only the distributor owner can change store credit terms.")
     owner_id = supplier_owner_id(user)
+    connections = getattr(db, "store_distributor_connections", None)
+    connection = await connections.find_one(
+        {"store_id": retailer_id, "distributor_id": owner_id, "status": "APPROVED"},
+        {"_id": 0, "store_id": 1},
+    ) if connections is not None else None
     relationship = await db.orders.find_one({
         "supplier_id": owner_id, "retailer_id": retailer_id, "external_order": {"$ne": True},
     }, {"_id": 0, "retailer_name": 1})
-    if not relationship:
+    if not relationship and not connection:
         raise HTTPException(404, "Store not found for this distributor.")
-    retailer = await db.users.find_one({"id": retailer_id, "role": "retailer"}, {"_id": 0, "business_name": 1})
+    retailer = await db.users.find_one(
+        {"id": retailer_id, "role": "retailer"}, {"_id": 0, "business_name": 1},
+    )
     if not retailer:
         raise HTTPException(404, "Store not found.")
     now = now_iso()
@@ -5821,7 +6048,7 @@ async def update_store_credit_terms(
         "supplier_id": owner_id,
         "retailer_id": retailer_id,
         "supplier_name": user.get("business_name", ""),
-        "retailer_name": retailer.get("business_name") or relationship.get("retailer_name", ""),
+        "retailer_name": retailer.get("business_name") or (relationship or {}).get("retailer_name", ""),
         "credit_limit": moneylib.as_json(moneylib.q(body.credit_limit)),
         "payment_due_days": body.payment_due_days,
         "updated_at": now,

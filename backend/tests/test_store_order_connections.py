@@ -86,6 +86,58 @@ def test_approved_connection_uses_custom_price_not_client_price(order_client):
     assert stored["items"][0]["unit_price"] == 7.5
 
 
+def test_frozen_approved_connection_cannot_place_order(order_client):
+    client, database = order_client
+    asyncio.run(database.store_distributor_connections.insert_one({
+        "id": "connection-frozen", "store_id": "store-1", "distributor_id": "distributor-1",
+        "status": "APPROVED", "order_blocked": True,
+        "order_blocked_reason": "Overdue balance", "order_blocked_debt_amount": 25,
+    }))
+
+    response = client.post("/api/orders", json=ORDER_BODY)
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "DISTRIBUTOR_ORDERS_FROZEN"
+    assert response.json()["detail"]["distributors"] == [{
+        "id": "distributor-1", "reason": "Overdue balance", "debt_amount": 25,
+    }]
+    assert asyncio.run(database.orders.count_documents({})) == 0
+
+
+def test_frozen_connection_marks_partner_pricing_as_not_orderable(order_client):
+    _client, database = order_client
+    asyncio.run(database.store_distributor_connections.insert_one({
+        "id": "connection-frozen", "store_id": "store-1", "distributor_id": "distributor-1",
+        "status": "APPROVED", "order_blocked": True, "order_blocked_reason": "Debt",
+        "order_blocked_debt_amount": 25,
+    }))
+
+    products = asyncio.run(server._apply_partner_pricing([{
+        "id": "product-1", "supplier_id": "distributor-1", "name": "Tea", "price_per_unit": 12,
+    }], "store-1"))
+
+    assert products[0]["order_blocked"] is True
+    assert products[0]["can_order"] is False
+    assert products[0]["order_block_reason"] == "Debt"
+    assert products[0]["order_blocked_debt_amount"] == 25
+
+
+def test_frozen_connection_cannot_start_price_negotiation(order_client):
+    client, database = order_client
+    asyncio.run(database.store_distributor_connections.insert_one({
+        "id": "connection-frozen", "store_id": "store-1", "distributor_id": "distributor-1",
+        "status": "APPROVED", "order_blocked": True, "order_blocked_reason": "Debt",
+    }))
+
+    response = client.post("/api/price-negotiations", json={
+        "product_id": "product-1", "quantity": 2, "proposed_price": 5,
+    })
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "DISTRIBUTOR_ORDERS_FROZEN"
+    assert asyncio.run(database.price_negotiations.count_documents({})) == 0
+
+
 @pytest.mark.parametrize("gateway", ["tbc", "bog"])
 def test_hosted_bank_checkout_requires_approved_connection(order_client, monkeypatch, gateway):
     client, database = order_client

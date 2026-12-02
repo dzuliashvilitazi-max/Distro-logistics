@@ -7,6 +7,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Check, X, Tags, Store, Megaphone } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import SupplierStoreManagement from "@/pages/supplier/SupplierStoreManagement";
 
 const storeName = (c) => c.store?.business_name || c.store?.name || c.store_id;
 
@@ -30,6 +31,8 @@ export default function SupplierStores() {
   const [pending, setPending] = useState([]);
   const [active, setActive] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [detailStore, setDetailStore] = useState(null);
+  const [detailRefresh, setDetailRefresh] = useState(0);
   const [busyId, setBusyId] = useState("");
   const [pricingStore, setPricingStore] = useState(null);
   const [approvalMode, setApprovalMode] = useState(false);
@@ -110,7 +113,7 @@ export default function SupplierStores() {
         <p className="mt-1 text-sm text-muted-foreground">მართეთ პარტნიორი მაღაზიები და მათი ინდივიდუალური ფასები.</p>
       </div>
 
-      <div className="mb-5 flex flex-wrap items-center gap-2">
+      {!detailStore && <div className="mb-5 flex flex-wrap items-center gap-2">
         <Button variant={tab === "PENDING" ? "default" : "outline"} onClick={() => setTab("PENDING")} data-testid="tab-pending">
           მოთხოვნები {pending.length > 0 && <Badge className="ml-2">{pending.length}</Badge>}
         </Button>
@@ -122,9 +125,15 @@ export default function SupplierStores() {
             <Megaphone className="mr-2 h-4 w-4" />მასობრივი შეთავაზების გაგზავნა
           </Button>
         )}
-      </div>
+      </div>}
 
-      {loading ? <p className="py-10 text-center text-sm text-muted-foreground">იტვირთება...</p>
+      {detailStore ? <SupplierStoreManagement
+        connection={detailStore}
+        refreshToken={detailRefresh}
+        onBack={() => setDetailStore(null)}
+        onManagePricing={() => { setApprovalMode(false); setPricingStore(detailStore); }}
+        onChanged={load}
+      /> : loading ? <p className="py-10 text-center text-sm text-muted-foreground">იტვირთება...</p>
         : rows.length === 0 ? <p className="rounded-xl border border-dashed border-border py-16 text-center text-sm text-muted-foreground">
           {tab === "PENDING" ? "ახალი მოთხოვნები არ არის" : "აქტიური მაღაზიები არ არის"}
         </p> : (
@@ -134,9 +143,10 @@ export default function SupplierStores() {
                 <div className="flex items-start gap-3">
                   <Store className="mt-0.5 h-5 w-5 text-primary" />
                   <div className="min-w-0">
-                    <p className="truncate font-semibold">{storeName(c)}</p>
+                    {tab === "APPROVED" ? <button type="button" className="truncate text-left font-semibold hover:text-primary" onClick={() => setDetailStore(c)} data-testid={`store-detail-${c.store_id}`}>{storeName(c)}</button>
+                      : <p className="truncate font-semibold">{storeName(c)}</p>}
                     <p className="text-xs text-muted-foreground">{[c.store?.city, c.store?.email, c.store?.phone].filter(Boolean).join(" · ")}</p>
-                    {tab === "APPROVED" && <p className="mt-1 font-mono text-[11px] text-muted-foreground">ფასდაკლება: {Number(c.discount_percent || 0)}%</p>}
+                    {tab === "APPROVED" && <div className="mt-1 flex flex-wrap items-center gap-2"><Badge className={c.order_blocked ? "border-rose-500/30 bg-rose-500/10 text-rose-500" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"}>{c.order_blocked ? "გაყინული" : "აქტიური"}</Badge><span className="font-mono text-[11px] text-muted-foreground">ფასდაკლება: {Number(c.discount_percent || 0)}%</span></div>}
                   </div>
                 </div>
                 <div className="mt-4 flex flex-wrap gap-2">
@@ -168,6 +178,7 @@ export default function SupplierStores() {
         onSaved={() => {
           if (approvalMode) setTab("APPROVED");
           load();
+          if (detailStore) setDetailRefresh((value) => value + 1);
         }}
       />
       <ProductOfferDialog
