@@ -53,6 +53,32 @@ def test_requires_admin(client):
     assert client.get("/api/admin/analytics/overview").status_code == 403
 
 
+def test_public_landing_statistics_use_distinct_database_values(client):
+    import asyncio
+
+    async def add_records():
+        await server.db.products.insert_many([
+            {"id": "active-product", "active": True},
+            {"id": "legacy-product"},
+            {"id": "inactive-product", "active": False},
+        ])
+        await server.db.orders.insert_many([
+            {"id": "duplicate-status", "status": "Delivered"},
+            {"id": "empty-status", "status": ""},
+            {"id": "missing-status"},
+        ])
+
+    asyncio.run(add_records())
+    response = TestClient(server.app).get("/api/public/statistics")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "user_role_count": 3,
+        "active_product_count": 2,
+        "order_status_count": 4,
+    }
+
+
 @pytest.mark.parametrize("months", [6, 12])
 def test_series_length_and_current_month(client, months):
     body = client.get("/api/admin/analytics/overview", params={"months": months}).json()

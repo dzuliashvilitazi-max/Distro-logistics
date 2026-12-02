@@ -8579,6 +8579,19 @@ async def admin_analytics(user: dict = Depends(require_role("admin"))):
             "suppliers": counts.get("supplier", {}).get("count", 0),
             "pending_suppliers": counts.get("supplier", {}).get("pending", 0)}
 
+@api.get("/public/statistics")
+async def public_landing_statistics():
+    roles = await db.users.distinct("role")
+    order_statuses = await db.orders.distinct("status")
+    active_products = await db.products.count_documents({"active": {"$ne": False}})
+    return {
+        "user_role_count": len({role.strip() for role in roles if isinstance(role, str) and role.strip()}),
+        "active_product_count": active_products,
+        "order_status_count": len({status.strip() for status in order_statuses
+                                    if isinstance(status, str) and status.strip()}),
+    }
+
+
 @api.get("/health/db")
 async def health_db():
     try:

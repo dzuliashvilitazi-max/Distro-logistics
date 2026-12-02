@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { motion } from "framer-motion";
 import { Truck, Package, ShieldCheck, TrendingUp, BarChart3, MessageSquare, ArrowRight, Boxes, Globe } from "lucide-react";
@@ -5,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/AuthContext";
 import { useI18n } from "@/context/I18nContext";
 import { LANGUAGES } from "@/lib/i18n";
+import { api } from "@/lib/api";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import logo from '@/assets/logo.png';
 
@@ -28,6 +30,33 @@ export function PublicLangSwitcher() {
 export default function Landing() {
   const { user } = useAuth();
   const { t } = useI18n();
+  const [publicStats, setPublicStats] = useState(null);
+  const [statsError, setStatsError] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let requestInFlight = false;
+    const refreshStats = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const { data } = await api.get("/public/statistics");
+        if (active) {
+          setPublicStats(data);
+          setStatsError(false);
+        }
+      } catch (requestError) {
+        if (active) setStatsError(true);
+      } finally {
+        requestInFlight = false;
+      }
+    };
+    void refreshStats();
+    const timer = window.setInterval(refreshStats, 30000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
   const FEATURES = [
     { icon: Package, t: "land.f1t", d: "land.f1d" },
     { icon: Truck, t: "land.f2t", d: "land.f2d" },
@@ -72,9 +101,10 @@ export default function Landing() {
               <Link to="/register"><Button size="lg" className="h-12 px-6 text-base" data-testid="hero-start-btn">{t("land.startDistributing")} <ArrowRight className="ml-1.5 h-4.5 w-4.5" /></Button></Link>
             </div>
             <div className="mt-10 grid max-w-lg grid-cols-3 gap-4 border-t border-border pt-6 sm:gap-8">
-              {[["3", "land.statRoles"], ["8+", "land.statProducts"], ["5", "land.statStates"]].map(([n, l]) => (
-                <div key={l} className="min-w-0"><p className="text-3xl font-extrabold leading-none text-foreground">{n}</p><p className="mt-2 break-words font-mono text-[11px] uppercase leading-snug tracking-wider text-muted-foreground sm:text-xs">{t(l)}</p></div>
+              {[[publicStats?.user_role_count, "land.statRoles"], [publicStats?.active_product_count, "land.statProducts"], [publicStats?.order_status_count, "land.statStates"]].map(([value, label]) => (
+                <div key={label} className="min-w-0"><p className="text-3xl font-extrabold leading-none text-foreground">{Number.isInteger(value) ? value : statsError ? "—" : "…"}</p><p className="mt-2 break-words font-mono text-[11px] uppercase leading-snug tracking-wider text-muted-foreground sm:text-xs">{t(label)}</p></div>
               ))}
+              <p className="sr-only" role={statsError ? "alert" : "status"}>{t(statsError ? "land.statsError" : publicStats ? "land.statsLoaded" : "land.statsLoading")}</p>
             </div>
           </motion.div>
           <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} transition={{ duration: 0.6, delay: 0.15 }} className="relative flex items-center justify-center">
