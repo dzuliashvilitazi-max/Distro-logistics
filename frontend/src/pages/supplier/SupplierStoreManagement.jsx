@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { ArrowLeft, Ban, CheckCircle2, Clock3, Loader2, RefreshCw, Save, Tags } from "lucide-react";
+import { ArrowLeft, Ban, CheckCircle2, Clock3, Loader2, Mail, MapPin, Phone, RefreshCw, Save, Tags } from "lucide-react";
 import { toast } from "sonner";
 
 const money = (value) => `₾${Number(value || 0).toFixed(2)}`;
@@ -129,7 +129,7 @@ export default function SupplierStoreManagement({ connection, onBack, onManagePr
           <Button type="button" variant="ghost" onClick={onBack} aria-label="უკან მაღაზიების სიაში"><ArrowLeft className="h-4 w-4" /></Button>
           <div className="min-w-0">
             <h2 className="truncate text-lg font-semibold">{storeName}</h2>
-            <p className="truncate text-xs text-muted-foreground">{[data?.store?.city, data?.store?.email, data?.store?.phone].filter(Boolean).join(" · ") || "—"}</p>
+            <p className="truncate text-xs text-muted-foreground">{data?.store?.city || "—"}</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -139,6 +139,11 @@ export default function SupplierStoreManagement({ connection, onBack, onManagePr
           <Button type="button" variant="outline" size="sm" disabled={loading} onClick={load} aria-label="განახლება"><RefreshCw className="mr-1.5 h-4 w-4" />განახლება</Button>
         </div>
       </header>
+      {data && <dl className="grid min-w-0 gap-3 border-b border-border pb-4 sm:grid-cols-2 xl:grid-cols-3" data-testid="store-contact-details">
+        <div className="flex min-w-0 items-start gap-2"><Phone className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /><div className="min-w-0"><dt className="text-[11px] font-medium text-muted-foreground">ტელეფონი</dt><dd className="break-words text-sm">{data.store.phone || "მითითებული არ არის"}</dd></div></div>
+        <div className="flex min-w-0 items-start gap-2"><Mail className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /><div className="min-w-0"><dt className="text-[11px] font-medium text-muted-foreground">ელფოსტა</dt><dd className="break-words text-sm">{data.store.email || "მითითებული არ არის"}</dd></div></div>
+        <div className="flex min-w-0 items-start gap-2 sm:col-span-2 xl:col-span-1"><MapPin className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /><div className="min-w-0"><dt className="text-[11px] font-medium text-muted-foreground">მისამართი</dt><dd className="break-words text-sm">{data.store.address || "მითითებული არ არის"}</dd></div></div>
+      </dl>}
       {data?.connection?.last_status_sms_status && <p className="text-xs text-muted-foreground" role="status">ბოლო SMS: {smsStatusLabel[data.connection.last_status_sms_status] || data.connection.last_status_sms_status} · {dateTime(data.connection.last_status_sms_at)}</p>}
 
       {loading && !data ? <p className="py-10 text-center text-sm text-muted-foreground" role="status">მაღაზიის მონაცემები იტვირთება...</p>

@@ -145,7 +145,11 @@ export default function SupplierStores() {
                   <div className="min-w-0">
                     {tab === "APPROVED" ? <button type="button" className="truncate text-left font-semibold hover:text-primary" onClick={() => setDetailStore(c)} data-testid={`store-detail-${c.store_id}`}>{storeName(c)}</button>
                       : <p className="truncate font-semibold">{storeName(c)}</p>}
-                    <p className="text-xs text-muted-foreground">{[c.store?.city, c.store?.email, c.store?.phone].filter(Boolean).join(" · ")}</p>
+                    <div className="mt-1 grid min-w-0 gap-1 text-[11px] text-muted-foreground">
+                      <p className="break-words"><span className="font-medium">ტელ:</span> {c.store?.phone || "—"}</p>
+                      <p className="break-words"><span className="font-medium">ელფოსტა:</span> {c.store?.email || "—"}</p>
+                      <p className="break-words"><span className="font-medium">მისამართი:</span> {c.store?.address || "—"}</p>
+                    </div>
                     {tab === "APPROVED" && <div className="mt-1 flex flex-wrap items-center gap-2"><Badge className={c.order_blocked ? "border-rose-500/30 bg-rose-500/10 text-rose-500" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"}>{c.order_blocked ? "გაყინული" : "აქტიური"}</Badge><span className="font-mono text-[11px] text-muted-foreground">ფასდაკლება: {Number(c.discount_percent || 0)}%</span></div>}
                   </div>
                 </div>
