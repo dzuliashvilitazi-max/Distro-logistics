@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { unsubscribeFromPush } from "@/lib/push";
+import { queryClient } from "@/lib/queryClient";
 
 const AuthContext = createContext(null);
 export const useAuth = () => useContext(AuthContext);
@@ -58,6 +59,7 @@ export function AuthProvider({ children }) {
   const logout = () => {
     unsubscribeFromPush(localStorage.getItem("distro_token"));
     localStorage.removeItem("distro_token");
+    queryClient.clear();
     setUser(null);
   };
 

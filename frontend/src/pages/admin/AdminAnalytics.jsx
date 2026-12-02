@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useI18n } from "@/context/I18nContext";
 import { Loader2 } from "lucide-react";
@@ -28,25 +29,19 @@ export default function AdminAnalytics() {
   const [days, setDays] = useState(30);
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    let cancelled = false;
-    const params = dateFrom || dateTo
+  const params = useMemo(() => dateFrom || dateTo
       ? { granularity, ...(dateFrom ? { start_date: dateFrom } : {}), ...(dateTo ? { end_date: dateTo } : {}) }
       : granularity === "daily"
         ? { granularity, days }
-        : { ...PERIODS.find((p) => p.value === period).params, granularity };
-    const load = () => api.get("/admin/analytics/overview", { params })
-      .then((r) => { if (!cancelled) setData(r.data); })
-      .catch(() => {})
-      .finally(() => { if (!cancelled) setLoading(false); });
-    setLoading(true);
-    load();
-    const timer = setInterval(load, 15000);
-    return () => { cancelled = true; clearInterval(timer); };
-  }, [granularity, period, days, dateFrom, dateTo]);
+        : { ...PERIODS.find((p) => p.value === period).params, granularity },
+    [granularity, period, days, dateFrom, dateTo]);
+  const { data, isFetching, isPending } = useQuery({
+    queryKey: ["admin-analytics", params],
+    queryFn: async () => (await api.get("/admin/analytics/overview", { params })).data,
+    refetchInterval: 15000,
+    refetchIntervalInBackground: true,
+    retry: false,
+  });
 
   const s = data?.summary;
   return (
@@ -54,7 +49,7 @@ export default function AdminAnalytics() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold tracking-tight">ანალიტიკა</h1>
         <div className="flex items-center gap-2">
-          {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+          {isFetching && <Loader2 className="h-4 w-4 animate-spin" />}
           <div className="inline-flex rounded-md border border-border p-0.5" role="group" aria-label="ანალიტიკის პერიოდულობა">
             {[ ["daily", "დღიური"], ["monthly", "თვიური"] ].map(([value, label]) => (
               <button
@@ -99,7 +94,7 @@ export default function AdminAnalytics() {
         </div>
       </div>
 
-      {loading && !data && (
+      {isPending && !data && (
         <div className="space-y-4" data-testid="admin-analytics-skeleton" aria-busy="true">
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">{[0, 1, 2, 3, 4].map((item) => <Skeleton key={item} className="h-28" />)}</div>
           <Skeleton className="h-80 w-full" />

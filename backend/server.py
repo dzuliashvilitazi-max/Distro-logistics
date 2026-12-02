@@ -7205,27 +7205,34 @@ async def _supplier_live_driver_snapshot(supplier_id: str, warehouse_id: Optiona
     if warehouse_id:
         query["warehouse_id"] = warehouse_id
     routes = await db.delivery_routes.find(query, {"_id": 0, "share_token_hash": 0}).to_list(250)
+    order_ids = list({
+        stop.get("order_id")
+        for route in routes
+        for stop in route.get("stops", [])
+        if stop.get("order_id")
+    })
+    all_route_orders = await db.orders.find({
+        "id": {"$in": order_ids}, "supplier_id": supplier_id,
+    }, {"_id": 0, "id": 1, "order_no": 1, "retailer_name": 1, "status": 1, "total": 1}).to_list(len(order_ids) or 1) if order_ids else []
+    orders_by_id = {order["id"]: order for order in all_route_orders}
     live_drivers = []
     for route in routes:
-        order_ids = [stop.get("order_id") for stop in route.get("stops", []) if stop.get("order_id")]
-        all_route_orders = await db.orders.find({
-            "id": {"$in": order_ids}, "supplier_id": supplier_id,
-        }, {"_id": 0, "id": 1, "order_no": 1, "retailer_name": 1, "status": 1, "total": 1}).to_list(24)
-        route_orders = [order for order in all_route_orders if order.get("status") == "In Transit"]
-        orders_by_id = {order["id"]: order for order in all_route_orders}
+        route_order_ids = [stop.get("order_id") for stop in route.get("stops", []) if stop.get("order_id")]
+        route_orders_by_id = {order_id: orders_by_id[order_id] for order_id in route_order_ids if order_id in orders_by_id}
+        route_orders = [order for order in route_orders_by_id.values() if order.get("status") == "In Transit"]
         deliveries = [
             {
                 "order_id": stop.get("order_id"),
-                "order_no": orders_by_id.get(stop.get("order_id"), {}).get("order_no", stop.get("order_no", "")),
-                "retailer_name": orders_by_id.get(stop.get("order_id"), {}).get("retailer_name", stop.get("retailer_name", "")),
-                "status": orders_by_id.get(stop.get("order_id"), {}).get("status", stop.get("status", "")),
-                "total": orders_by_id.get(stop.get("order_id"), {}).get("total", 0),
+                "order_no": route_orders_by_id.get(stop.get("order_id"), {}).get("order_no", stop.get("order_no", "")),
+                "retailer_name": route_orders_by_id.get(stop.get("order_id"), {}).get("retailer_name", stop.get("retailer_name", "")),
+                "status": route_orders_by_id.get(stop.get("order_id"), {}).get("status", stop.get("status", "")),
+                "total": route_orders_by_id.get(stop.get("order_id"), {}).get("total", 0),
                 "sequence": stop.get("sequence", 0),
                 "lat": stop.get("lat"),
                 "lon": stop.get("lon"),
             }
             for stop in route.get("stops", [])
-            if stop.get("order_id") in orders_by_id
+            if stop.get("order_id") in route_orders_by_id
         ]
         pending_deliveries = [
             delivery for delivery in deliveries

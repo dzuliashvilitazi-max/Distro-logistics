@@ -250,6 +250,38 @@ def test_live_route_replan_updates_only_active_owned_route(monkeypatch):
         teardown_function()
 
 
+def test_supplier_live_snapshot_batches_orders_for_multiple_routes(monkeypatch):
+    client, db, _sockets = setup(monkeypatch)
+    second_order = {**ORDER, "id": "order-2", "order_no": "ORD-2", "retailer_name": "Store Two"}
+    second_route = copy.deepcopy(ROUTE)
+    second_route.update({
+        "id": "route-2", "driver_id": "driver-2", "driver_name": "Driver Two",
+        "stops": [{"order_id": "order-2", "order_no": "ORD-2", "sequence": 1,
+                   "lat": 41.8, "lon": 44.9, "status": "In Transit"}],
+    })
+    db.orders.rows.append(second_order)
+    db.delivery_routes.rows.append(second_route)
+    find_calls = []
+    original_find = db.orders.find
+
+    def counted_find(query, projection=None):
+        find_calls.append(query)
+        return original_find(query, projection)
+
+    db.orders.find = counted_find
+    supplier = {"id": "supplier-1", "role": "supplier", "supplier_access_role": "global_admin"}
+    server.app.dependency_overrides[server.get_current_user] = lambda: supplier
+    try:
+        response = client.get("/api/supplier/live-drivers")
+
+        assert response.status_code == 200, response.text
+        assert len(response.json()["drivers"]) == 2
+        assert len(find_calls) == 1
+        assert set(find_calls[0]["id"]["$in"]) == {"order-1", "order-2"}
+    finally:
+        teardown_function()
+
+
 def test_location_is_rejected_when_route_has_no_in_transit_orders(monkeypatch):
     client, db, sockets = setup(monkeypatch, order_status="Delivered")
     try:
