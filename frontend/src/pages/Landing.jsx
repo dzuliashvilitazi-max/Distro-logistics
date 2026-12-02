@@ -138,6 +138,7 @@ export default function Landing() {
             <div className="flex gap-4 text-xs">
               <Link to="/terms" className="text-muted-foreground transition-colors hover:text-primary hover:underline" data-testid="footer-terms-link">{t("auth.terms")}</Link>
               <Link to="/privacy" className="text-muted-foreground transition-colors hover:text-primary hover:underline" data-testid="footer-privacy-link">{t("auth.privacy")}</Link>
+              <Link to="/distributor-agreement" className="text-muted-foreground transition-colors hover:text-primary hover:underline" data-testid="footer-distributor-agreement-link">{t("auth.distributorAgreement")}</Link>
             </div>
           </div>
           <Link to="/register"><Button variant="outline" data-testid="footer-cta-btn">{t("land.createAccount")}</Button></Link>

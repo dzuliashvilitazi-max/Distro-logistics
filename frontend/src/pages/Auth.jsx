@@ -24,6 +24,7 @@ export default function Auth({ mode }) {
   const [loading, setLoading] = useState(false);
   const [role, setRole] = useState("retailer");
   const [agreed, setAgreed] = useState(false);
+  const [agreedDistributor, setAgreedDistributor] = useState(false);
   const [verifyEmail, setVerifyEmail] = useState(null);
   const [code, setCode] = useState("");
   const [verifying, setVerifying] = useState(false);
@@ -37,6 +38,7 @@ export default function Auth({ mode }) {
   const submit = async (e) => {
     e.preventDefault();
     if (isRegister && !agreed) { toast.error(t("auth.mustAgree")); return; }
+    if (isRegister && role === "supplier" && !agreedDistributor) { toast.error(t("auth.mustAgreeDistributor")); return; }
     if (isRegister && form.vat_registered === null) { toast.error(t("vat.required")); return; }
     if (isRegister) {
       const ibanStatus = validateGeorgianIban(form.iban).status;
@@ -49,7 +51,7 @@ export default function Auth({ mode }) {
     setLoading(true);
     try {
       if (isRegister) {
-        const res = await register({ ...form, role, accept_terms: true });
+        const res = await register({ ...form, role, accept_terms: true, accept_distributor_agreement: role === "supplier" && agreedDistributor });
         if (res.verification_required) {
           setVerifyEmail(res.email);
           toast.success(`${t("verify.sentTo")} ${res.email}`);
@@ -230,14 +232,35 @@ export default function Auth({ mode }) {
               <label className="flex items-start gap-2.5 text-sm" data-testid="register-terms-label">
                 <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} data-testid="register-terms-checkbox" className="mt-0.5 h-4 w-4 shrink-0 rounded border-input accent-primary" />
                 <span className="text-muted-foreground">
-                  {t("auth.agreePrefix")}
+                  {t("auth.consentTermsPrefix")}
                   <Link to="/terms" target="_blank" className="font-semibold text-primary hover:underline" data-testid="terms-link">{t("auth.terms")}</Link>
-                  {t("auth.and")}
+                  {t("auth.andRead")}
                   <Link to="/privacy" target="_blank" className="font-semibold text-primary hover:underline" data-testid="privacy-link">{t("auth.privacy")}</Link>
                 </span>
               </label>
             )}
-            <Button type="submit" className="h-11 w-full text-base" disabled={loading || (isRegister && !agreed)} data-testid="auth-submit">
+            {isRegister && role === "supplier" && (
+              <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3 text-xs" data-testid="register-agreement-parties">
+                <p className="font-semibold text-foreground">{t("auth.agreementParties")}</p>
+                <p><span className="font-medium text-foreground">{t("auth.platformParty")}:</span> DistroLogistics · 01117060080 · 514070015 · distrologistics1@gmail.com</p>
+                <div className="border-t border-border pt-2">
+                  <p className="font-medium text-foreground">{t("auth.supplierParty")}:</p>
+                  <p>{form.business_name || "—"} · {form.identification_number || "—"}</p>
+                  <p>{form.name || "—"} · {form.email || "—"} · {form.phone || "—"}</p>
+                  <p>{form.address || "—"}</p>
+                </div>
+              </div>
+            )}
+            {isRegister && role === "supplier" && (
+              <label className="flex items-start gap-2.5 text-sm" data-testid="register-distributor-agreement-label">
+                <input type="checkbox" checked={agreedDistributor} onChange={(event) => setAgreedDistributor(event.target.checked)} data-testid="register-distributor-agreement-checkbox" className="mt-0.5 h-4 w-4 shrink-0 rounded border-input accent-primary" />
+                <span className="text-muted-foreground">
+                  {t("auth.agreeDistributorPrefix")}
+                  <Link to="/distributor-agreement" target="_blank" className="font-semibold text-primary hover:underline" data-testid="distributor-agreement-link">{t("auth.distributorAgreement")}</Link>
+                </span>
+              </label>
+            )}
+            <Button type="submit" className="h-11 w-full text-base" disabled={loading || (isRegister && (!agreed || (role === "supplier" && !agreedDistributor)))} data-testid="auth-submit">
               {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <>{isRegister ? t("auth.createAccount") : t("auth.signIn")} <ArrowRight className="ml-1.5 h-4 w-4" /></>}
             </Button>
           </form>

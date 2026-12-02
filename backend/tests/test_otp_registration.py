@@ -76,6 +76,7 @@ def supplier_payload():
         "bank_name": "საქართველოს ბანკი",
         "iban": "GE29NB0000000101904917",
         "accept_terms": True,
+        "accept_distributor_agreement": True,
     }
 
 

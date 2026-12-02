@@ -90,6 +90,7 @@ class TestAuth:
             "email": s_email, "password": "Password@123", "name": "T Sup", "role": "supplier",
             "business_name": "TEST Supplier Co", "address": "2 Test Rd",
             "identification_number": "123456789", "vat_registered": False, "accept_terms": True,
+            "accept_distributor_agreement": True,
             "iban": "GE29NB0000000101904917",
         })
         assert r2.status_code == 200

@@ -571,6 +571,7 @@ class RegisterIn(BaseModel):
     bank_name: Optional[str] = ""
     iban: str
     accept_terms: bool = False
+    accept_distributor_agreement: bool = False
     vat_registered: bool  # VAT payer (mandatory choice)
 
     @field_validator("cities")
@@ -1627,7 +1628,14 @@ async def register(body: RegisterIn, request: Request):
         raise HTTPException(400, "Identification number is required")
     if not body.accept_terms:
         raise HTTPException(400, "You must accept the Terms of Service and Privacy Policy to create an account.")
-    terms_version = "2026-06-01"
+    if body.role == "supplier" and not body.accept_distributor_agreement:
+        raise HTTPException(400, "You must accept the Distributor Agreement to create a supplier account.")
+    document_versions = {
+        "terms": "2026-12-02",
+        "privacy": "2026-12-02",
+        "distributor_agreement": "2026-12-02",
+    }
+    terms_version = document_versions["terms"]
     accepted_at = now_iso()
     xff = request.headers.get("x-forwarded-for", "")
     client_ip = xff.split(",")[0].strip() if xff else (request.client.host if request.client else "")
@@ -1652,19 +1660,53 @@ async def register(body: RegisterIn, request: Request):
         "email_verified": False,
         "terms_accepted": True, "terms_accepted_at": accepted_at,
         "terms_accepted_ip": client_ip, "terms_version": terms_version,
+        "privacy_acknowledged_at": accepted_at, "privacy_version": document_versions["privacy"],
+        "privacy_acknowledged_ip": client_ip,
         "created_at": now_iso(),
     }
+    if body.role == "supplier":
+        user.update({
+            "distributor_agreement_accepted_at": accepted_at,
+            "distributor_agreement_version": document_versions["distributor_agreement"],
+            "distributor_agreement_accepted_ip": client_ip,
+        })
     if body.role == "retailer":
         user.update({"store_access_role": "global_admin", "branch_role": "Global Admin"})
         user["entityGroup"] = _entity_group_for_type(body.establishment_type)
         user["is_retail"] = user["entityGroup"] == "RETAIL"
     await db.users.insert_one(_encrypt_sensitive_fields(user))
     await _ensure_admin_contacts(uid)
-    await db.terms_acceptances.insert_one({
-        "id": str(uuid.uuid4()), "user_id": uid, "email": email, "role": body.role,
-        "terms_version": terms_version, "accepted_at": accepted_at, "ip": client_ip,
-        "user_agent": request.headers.get("user-agent", ""),
-    })
+    accepted_documents = ["terms", "privacy"]
+    if body.role == "supplier":
+        accepted_documents.append("distributor_agreement")
+    for document_key in accepted_documents:
+        acceptance = {
+            "id": str(uuid.uuid4()), "user_id": uid, "email": email, "role": body.role,
+            "document_key": document_key,
+            "document_version": document_versions[document_key],
+            "terms_version": terms_version,
+            "accepted_at": accepted_at, "ip": client_ip,
+            "user_agent": request.headers.get("user-agent", ""),
+        }
+        if document_key == "distributor_agreement":
+            acceptance["parties"] = {
+                "platform": {
+                    "name": "DistroLogistics",
+                    "identification_number": "01117060080",
+                    "phone": "514070015",
+                    "email": "distrologistics1@gmail.com",
+                    "registered_address_reference": "Public registry record for identification number 01117060080",
+                },
+                "supplier": {
+                    "business_name": user["business_name"],
+                    "identification_number": user["identification_number"],
+                    "representative_name": user["name"],
+                    "email": user["email"],
+                    "phone": user["phone"],
+                    "address": user["address"],
+                },
+            }
+        await db.terms_acceptances.insert_one(acceptance)
     await issue_otp(email, body.name)
     return {"verification_required": True, "email": email}
 

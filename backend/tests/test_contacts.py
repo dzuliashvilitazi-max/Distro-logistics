@@ -225,6 +225,70 @@ def test_registration_adds_admin_to_new_account_contacts(monkeypatch):
         server.app.dependency_overrides.pop(server.get_current_user, None)
 
 
+def test_registration_requires_supplier_agreement_and_audits_each_document(monkeypatch):
+    client, _ = setup_contact_test(monkeypatch)
+    monkeypatch.setattr(server, "is_disposable_email", lambda email: False)
+    monkeypatch.setattr(server, "issue_otp", lambda *args, **kwargs: asyncio.sleep(0))
+
+    retailer_response = client.post("/api/auth/register", json={
+        "email": "retailer-legal@example.com",
+        "password": "valid-password-123",
+        "name": "Retailer",
+        "role": "retailer",
+        "identification_number": "12345678901",
+        "iban": "GE29NB0000000101904917",
+        "vat_registered": False,
+        "accept_terms": True,
+    })
+    assert retailer_response.status_code == 200
+    retailer = next(row for row in server.db.users.rows if row.get("email") == "retailer-legal@example.com")
+    retailer_documents = [
+        row["document_key"] for row in server.db.terms_acceptances.rows
+        if row["user_id"] == retailer["id"]
+    ]
+    assert set(retailer_documents) == {"terms", "privacy"}
+
+    supplier_payload = {
+        "email": "supplier-legal@example.com",
+        "password": "valid-password-123",
+        "name": "Supplier",
+        "role": "supplier",
+        "identification_number": "12345678902",
+        "iban": "GE29NB0000000101904917",
+        "vat_registered": False,
+        "accept_terms": True,
+    }
+    missing_agreement = client.post("/api/auth/register", json=supplier_payload)
+    assert missing_agreement.status_code == 400
+    assert "Distributor Agreement" in missing_agreement.json()["detail"]
+
+    supplier_payload["accept_distributor_agreement"] = True
+    supplier_response = client.post("/api/auth/register", json=supplier_payload)
+    assert supplier_response.status_code == 200
+    supplier = next(row for row in server.db.users.rows if row.get("email") == "supplier-legal@example.com")
+    supplier_documents = [
+        row for row in server.db.terms_acceptances.rows
+        if row["user_id"] == supplier["id"]
+    ]
+    assert {row["document_key"] for row in supplier_documents} == {
+        "terms", "privacy", "distributor_agreement",
+    }
+    assert all(row["document_version"] == "2026-12-02" for row in supplier_documents)
+    assert len({row["accepted_at"] for row in supplier_documents}) == 1
+    assert supplier["privacy_acknowledged_ip"] == supplier["terms_accepted_ip"]
+    assert supplier["distributor_agreement_accepted_ip"] == supplier["terms_accepted_ip"]
+    distributor_acceptance = next(row for row in supplier_documents if row["document_key"] == "distributor_agreement")
+    assert distributor_acceptance["parties"]["platform"]["identification_number"] == "01117060080"
+    assert distributor_acceptance["parties"]["supplier"] == {
+        "business_name": supplier["business_name"],
+        "identification_number": supplier["identification_number"],
+        "representative_name": supplier["name"],
+        "email": supplier["email"],
+        "phone": supplier["phone"],
+        "address": supplier["address"],
+    }
+
+
 def test_startup_backfill_adds_admin_to_existing_users_idempotently(monkeypatch):
     client, owner = setup_contact_test(monkeypatch)
     server.db.users.rows.append({

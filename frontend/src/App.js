@@ -65,6 +65,7 @@ const Messages = lazyPage(() => import("@/pages/Messages"));
 const Profile = lazyPage(() => import("@/pages/Profile"));
 const TermsOfService = lazyPage(() => import("@/pages/TermsOfService"));
 const PrivacyPolicy = lazyPage(() => import("@/pages/PrivacyPolicy"));
+const DistributorAgreement = lazyPage(() => import("@/pages/DistributorAgreement"));
 
 function RoleHome() {
   const { user, loading } = useAuth();
@@ -104,6 +105,7 @@ function App() {
               <Route path="/reset-password" element={<ResetPassword />} />
               <Route path="/terms" element={<TermsOfService />} />
               <Route path="/privacy" element={<PrivacyPolicy />} />
+              <Route path="/distributor-agreement" element={<DistributorAgreement />} />
               <Route path="/driver/routes/:token" element={<Suspense fallback={<div className="h-screen animate-pulse bg-secondary" />}><DriverRoute /></Suspense>} />
               <Route path="/m/driver-route" element={<Suspense fallback={<div className="h-screen animate-pulse bg-secondary" />}><DriverRoute /></Suspense>} />
 

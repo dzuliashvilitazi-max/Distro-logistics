@@ -24,29 +24,47 @@ export default function PrivacyPolicy() {
       </header>
 
       <main className="mx-auto max-w-3xl px-4 py-10">
-        <h1 className="text-3xl font-extrabold tracking-tight sm:text-4xl">{t("auth.privacy")}</h1>
-        <p className="mt-2 font-mono text-xs uppercase tracking-wider text-muted-foreground">{t("legal.lastUpdated")}</p>
+        <h1 className="text-3xl font-extrabold tracking-tight sm:text-4xl">კონფიდენციალურობის პოლიტიკა</h1>
+        <p className="mt-2 font-mono text-xs uppercase tracking-wider text-muted-foreground">რედაქცია: 2026-12-02 · ძალაშია გამოქვეყნების დღიდან</p>
 
-        <S title="1. Information We Collect">
-          <p>We collect the information you provide when registering and using the platform: contact name, business name, email, phone, address and city, tax/identification number, establishment type, and — for suppliers — bank name and IBAN used for payouts. We also collect operational data such as orders, invoices, messages and notifications generated through your use of the marketplace.</p>
+        <p className="mt-6 text-sm leading-relaxed text-muted-foreground">ეს პოლიტიკა განმარტავს, როგორ ამუშავებს DistroLogistics პერსონალურ მონაცემებს პლატფორმის მუშაობისას. იგი წარმოადგენს ინფორმირების დოკუმენტს და თავისთავად არ ნიშნავს ყველა აღწერილი დამუშავების თანხმობაზე დაფუძნებას. სადაც კანონი თანხმობას მოითხოვს, იგი ცალკე, კონკრეტული მიზნისთვის იქნება მოთხოვნილი.</p>
+
+        <S title="1. ვინ არის მონაცემთა დამუშავებისთვის პასუხისმგებელი">
+          <p>დამუშავებისთვის პასუხისმგებელია DistroLogistics-ის სახელით მოქმედი პლატფორმის ოპერატორი. საიდენტიფიკაციო ნომერი: 01117060080; ტელეფონი: 514070015; ელფოსტა: distrologistics1@gmail.com. იურიდიული მისამართი არის საჯარო რეესტრში ამ საიდენტიფიკაციო ნომრით რეგისტრირებული მისამართი. მონაცემთა მოთხოვნებისა და კონფიდენციალურობის საკითხებისთვის გამოიყენეთ მითითებული ელფოსტა.</p>
         </S>
-        <S title="2. Payment & Card Data (PCI-DSS)">
-          <p>Payment cards are handled in a PCI-DSS compliant manner. We store only a secure payment token together with the card brand and last four digits. We never store full card numbers (PAN) or CVC codes. Card authentication uses a temporary authorization hold that is released immediately after verification.</p>
+        <S title="2. რა მონაცემებს ვამუშავებთ">
+          <p>ანგარიშის შექმნისა და გამოყენებისას შეიძლება დამუშავდეს სახელი, ელფოსტა, ტელეფონის ნომერი, ბიზნესის დასახელება, საიდენტიფიკაციო/საგადასახადო ნომერი, მისამართი, ქალაქი, ანგარიშის როლი და ბიზნესის კატეგორია. მიმწოდებლისგან შეიძლება მივიღოთ მომსახურების არეალი, საბანკო დაწესებულების დასახელება და IBAN. ფიზიკური პირის იდენტიფიკატორი, საკონტაქტო მონაცემი ან ინდივიდუალური მეწარმის მონაცემი პერსონალური მონაცემია.</p>
+          <p>პლატფორმის გამოყენებისას შეიძლება დამუშავდეს შეთავაზება, შეკვეთა, მიწოდების/შეკვეთის სტატუსი, ინვოისი, საკომისიოს დავალიანება და გადახდის სტატუსი, მხარეთა შეტყობინებები, მხარდაჭერის მოთხოვნები, თანხმობის ჩანაწერი, უსაფრთხოების ჟურნალი, IP მისამართი და ტექნიკური მოთხოვნის დრო. მონაცემთა კონკრეტული ველები დამოკიდებულია გამოყენებულ ფუნქციაზე.</p>
+          <p>გადახდისას შეიძლება ჩაერთოს TBC Bank-ის ან Bank of Georgia-ს გადახდის მომსახურება. შესაბამისი პროვაიდერის პირობები ნაჩვენებია გადახდის პროცესში. ამ პოლიტიკით არ კეთდება განცხადება ბარათის სრული ნომრის ან CVC-ის შენახვის, ან PCI-DSS შესაბამისობის შესახებ.</p>
         </S>
-        <S title="3. How We Use Your Information">
-          <p>We use your information to operate the marketplace: to facilitate orders between retailers and suppliers, process payments and commission billing, generate invoices, send notifications and reminders, provide support, prevent fraud, and comply with legal obligations.</p>
+        <S title="3. მიზნები და სამართლებრივი საფუძვლები">
+          <p>მონაცემები გამოიყენება ანგარიშის შესაქმნელად და დასაცავად; მყიდველისა და მიმწოდებლის დასაკავშირებლად და შეკვეთის გასატარებლად; შეთავაზებების, ინვოისებისა და საკომისიოს აღრიცხვისთვის; მომხმარებლის მოთხოვნებზე პასუხისთვის; შეტყობინებებისა და აუცილებელი მომსახურების განახლებების გასაგზავნად; თაღლითობისა და უსაფრთხოების რისკის გამოსავლენად; აგრეთვე კანონით დაკისრებული საბუღალტრო, საგადასახადო და სხვა ვალდებულებების შესასრულებლად.</p>
+          <p>კონკრეტული დამუშავების საფუძველი შეიძლება იყოს ხელშეკრულების დადება/შესრულება ან მომხმარებლის მოთხოვნა, კანონით დაკისრებული ვალდებულება, დამუშავებისთვის პასუხისმგებელი პირის ან მესამე პირის მნიშვნელოვანი ლეგიტიმური ინტერესი, ან მონაცემთა სუბიექტის თანხმობა — მხოლოდ იმ შემთხვევაში და იმ მოცულობით, როცა ეს შესაბამის მიზანს შეესაბამება და კანონით ნებადართულია. თანხმობის გამოხმობა არ აუქმებს მანამდე კანონიერად განხორციელებულ დამუშავებას და არ გამორიცხავს სხვა მოქმედ სამართლებრივ საფუძველს.</p>
         </S>
-        <S title="4. Commission Billing Data">
-          <p>For distributors we maintain a commission ledger, monthly invoices and payment records. Saved payment details are used only when you initiate and confirm a payment. Invoice and payment events are logged for accounting and legal purposes.</p>
+        <S title="4. ვის შეიძლება გადაეცეს მონაცემები">
+          <p>შეკვეთისთვის აუცილებელი ბიზნესისა და მიწოდების ინფორმაცია მიეწოდება შესაბამის მყიდველსა და მიმწოდებელს. მონაცემებზე შეზღუდული წვდომა შეიძლება ჰქონდეთ ჰოსტინგის/ტექნიკური მომსახურების, ელფოსტისა და შეტყობინებების, გადახდის დამუშავების და მომხმარებელთა მხარდაჭერის მიმწოდებლებს, მხოლოდ მათი მომსახურებისთვის საჭირო მოცულობით. ბანკის ან გადახდის მიმწოდებლის პირობები ხელმისაწვდომია გადახდის პროცესში. მიმღებები მონაცემებს ამუშავებენ კანონით და მათთან არსებული მომსახურების პირობებით განსაზღვრულ ფარგლებში.</p>
+          <p>მონაცემები შეიძლება მიეწოდოს უფლებამოსილ სახელმწიფო ორგანოს, სასამართლოს ან მარეგულირებელს, როდესაც ამას კანონი ან სავალდებულო მოთხოვნა ითვალისწინებს. პლატფორმა პერსონალურ მონაცემებს არ ყიდის.</p>
         </S>
-        <S title="5. Data Sharing">
-          <p>Order-related information is shared between the transacting retailer and supplier as needed to fulfil an order (e.g. business name, tax ID, delivery address). We share data with payment processors strictly to process payments, and with authorities where required by law. We do not sell your personal data.</p>
+        <S title="5. მონაცემთა საერთაშორისო გადაცემა">
+          <p>თუ ტექნიკური მომსახურების მიმწოდებელი მონაცემებს საქართველოს ფარგლებს გარეთ ამუშავებს ან გადასცემს, გადაცემა განხორციელდება მხოლოდ „პერსონალურ მონაცემთა დაცვის შესახებ“ საქართველოს კანონით დაშვებული საფუძვლითა და სათანადო გარანტიებით. კონკრეტული მიმღებისა და გადაცემის შესახებ ინფორმაციის მოთხოვნა შესაძლებელია მე-1 ნაწილში მითითებულ ელფოსტაზე.</p>
         </S>
-        <S title="6. Consent & Retention Records">
-          <p>When you accept our Terms of Service and this Privacy Policy at registration, we record the exact timestamp, the originating IP address and your user/account identifier as proof of consent for legal verification. We retain account, transaction and consent records for as long as your account is active and as required by applicable law.</p>
+        <S title="6. შენახვის ვადა და უსაფრთხოება">
+          <p>მონაცემები ინახება მხოლოდ შესაბამისი მიზნისთვის აუცილებელი ვადით. აქტიური ანგარიშის მონაცემები ინახება ანგარიშის გამოყენების პერიოდში; შეკვეთის, ინვოისის, გადახდისა და თანხმობის ჩანაწერები — შესაბამისი სახელშეკრულებო, საბუღალტრო/საგადასახადო მოთხოვნის ან სამართლებრივი დავის ვადით; ტექნიკური ჟურნალები — უსაფრთხოების მიზნისთვის აუცილებელი დროით. მიზნის მიღწევის ან კანონით დადგენილი შენახვის ვადის გასვლის შემდეგ მონაცემები წაიშლება, განადგურდება ან დეპერსონალიზდება, თუ მათი შემდგომი შენახვა კანონით არ არის საჭირო.</p>
+          <p>პლატფორმის ოპერატორი կիրառում է տվյալների բնույթին և რისკს შესაბამის ტექნიკურ და ორგანიზაციულ միջոցებს. ეს პოლიტიკა არ არის კონკრეტული უსაფრთხოების სტანდარტის ან სერტიფიკაციის დაპირება.</p>
         </S>
-        <S title="7. Your Rights & Contact">
-          <p>You may access or update your profile information at any time from your account settings, and request correction or deletion subject to legal retention requirements. For privacy questions, contact the platform administrator. See also our <Link to="/terms" className="font-semibold text-primary hover:underline">{t("auth.terms")}</Link>.</p>
+        <S title="7. პირდაპირი მარკეტინგი">
+          <p>პირდაპირი მარკეტინგისთვის მონაცემები მუშავდება მხოლოდ კანონით მოთხოვნილი წინასწარი თანხმობის საფუძველზე. მარკეტინგული შეტყობინების მიღებაზე უარის თქმა ან თანხმობის გამოხმობა შესაძლებელი იქნება იმავე შეტყობინებაში მითითებული მარტივი საშუალებით ან მე-1 ნაწილში მითითებულ საკონტაქტო არხზე. მომსახურებისთვის აუცილებელი შეკვეთისა და უსაფრთხოების შეტყობინებები მარკეტინგად არ მიიჩნევა.</p>
+        </S>
+        <S title="8. მონაცემთა სუბიექტის უფლებები">
+          <p>კანონის პირობების გათვალისწინებით, მონაცემთა სუბიექტს შეუძლია მოითხოვოს ინფორმაცია მის მონაცემებზე, ასლი, გასწორება/განახლება, წაშლა ან დამუშავების შეზღუდვა; შესაბამის შემთხვევებში გააპროტესტოს დამუშავება, გადაიტანოს მონაცემები ან გამოიხმოს თანხმობა. მოთხოვნისთვის გამოიყენეთ მე-1 ნაწილში მითითებული საკონტაქტო არხი; იდენტობის დადასტურება შეიძლება საჭირო გახდეს სხვა პირის მონაცემების დასაცავად.</p>
+          <p>მოთხოვნა შეიძლება შეიზღუდოს მხოლოდ კანონით დაშვებულ საფუძველზე, მაგალითად, თუ მონაცემის შენახვა სავალდებულოა ან იგი საჭიროა სამართლებრივი მოთხოვნის დასასაბუთებლად. მონაცემთა სუბიექტს ასევე შეუძლია მიმართოს საქართველოს სახელმწიფო აუდიტის სამსახურს, როგორც პერსონალურ მონაცემთა დაცვის საზედამხედველო ორგანოს, ან სასამართლოს.</p>
+        </S>
+        <S title="9. არასრულწლოვანთა მონაცემები">
+          <p>პლატფორმა ბიზნესებს შორის მომსახურებისთვისაა გათვალისწინებული და არასრულწლოვანთა ანგარიშების შექმნას არ ისახავს მიზნად. თუ გაირკვა, რომ შესაბამისი მონაცემები კანონით საჭირო წარმომადგენლის თანხმობის გარეშე შეგროვდა, პლატფორმა მიიღებს კანონით მოთხოვნილ ზომებს.</p>
+        </S>
+        <S title="10. ცვლილებები და წყაროები">
+          <p>პოლიტიკის ახალი რედაქცია ქვეყნდება ამ გვერდზე ვერსიის თარიღით. არსებითი ცვლილების შემთხვევაში მომხმარებელს ეცნობება შესაბამისი არხით; კანონით მოთხოვნილი ახალი თანხმობა ცალკე მოითხოვება. ძირითადი წყაროა <a href="https://matsne.gov.ge/ka/document/view/5827307" target="_blank" rel="noreferrer" className="font-semibold text-primary hover:underline">საქართველოს კანონი „პერსონალურ მონაცემთა დაცვის შესახებ“ (კონსოლიდირებული ტექსტი)</a>; ელექტრონული კომერციის კონტექსტისთვის იხილეთ <a href="https://matsne.gov.ge/ka/document/view/5825902" target="_blank" rel="noreferrer" className="font-semibold text-primary hover:underline">საქართველოს კანონი „ელექტრონული კომერციის შესახებ“</a>.</p>
+          <p>აგრეთვე იხილეთ <Link to="/terms" className="font-semibold text-primary hover:underline">მომსახურების პირობები</Link> და <Link to="/distributor-agreement" className="font-semibold text-primary hover:underline">დისტრიბუტორის ხელშეკრულება</Link>.</p>
         </S>
       </main>
     </div>
