@@ -144,6 +144,7 @@ def _install(monkeypatch, user):
         "pos_sales": Collection(),
         "store_expenses": Collection(),
         "notifications": Collection(),
+        "login_throttle": Collection(),
         "orders": orders,
         "products": Collection([{"id": "product-1", "name": "Tea", "sku": "TEA-1"}]),
         "users": Collection([

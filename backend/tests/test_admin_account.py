@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from mongomock_motor import AsyncMongoMockClient
 
 import seed
 import server
@@ -40,6 +41,7 @@ class Users:
 class FakeDB:
     def __init__(self, rows=None):
         self.users = Users(rows)
+        self.login_throttle = AsyncMongoMockClient().admin_account_test.login_throttle
 
 
 @pytest.fixture(autouse=True)
