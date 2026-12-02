@@ -20,8 +20,10 @@ export default function StoreDistributors() {
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState(null);
   const [products, setProducts] = useState([]);
+  const [categorySources, setCategorySources] = useState([]);
   const [loadingProducts, setLoadingProducts] = useState(false);
   const [search, setSearch] = useState("");
+  const [category, setCategory] = useState("");
   const [priceSort, setPriceSort] = useState("default");
   const [packageType, setPackageType] = useState("");
   const [packageSize, setPackageSize] = useState("");
@@ -77,14 +79,23 @@ export default function StoreDistributors() {
     let live = true;
     setLoadingProducts(true);
     setProducts([]);
+    setCategorySources([]);
     api.get("/products", { params: { supplier_id: selected.distributor_id } })
-      .then(({ data }) => live && setProducts(data))
+      .then(({ data }) => live && setProducts(Array.isArray(data) ? data : []))
       .catch((error) => toast.error(requestErrorMessage(error)))
       .finally(() => live && setLoadingProducts(false));
+    api.get("/categories/options")
+        .then(({ data }) => {
+          if (!live) return;
+          setCategorySources(Array.isArray(data) ? data : []);
+          setCategory("");
+        })
+      .catch(() => live && setCategorySources([]));
     return () => { live = false; };
   }, [selected]);
 
   useEffect(() => {
+    setCategory("");
     setPriceSort("default");
     setPackageType("");
     setPackageSize("");
@@ -92,8 +103,8 @@ export default function StoreDistributors() {
 
   const name = (c) => c.distributor?.business_name || c.distributor?.name || c.distributor_id;
   const visible = useMemo(() => filterAndSortProducts(products, {
-    query: search, sortBy: priceSort, packageType, packageSize,
-  }), [products, search, priceSort, packageType, packageSize]);
+    query: search, sortBy: priceSort, packageType, packageSize, category, categories: categorySources,
+  }), [products, search, priceSort, packageType, packageSize, category, categorySources]);
 
   return (
     <div>
@@ -140,7 +151,7 @@ export default function StoreDistributors() {
         : <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {distributors.map((c) => (
             <div key={c.distributor_id} className="flex flex-col rounded-lg border border-border bg-card transition-colors hover:border-primary/50">
-              <button type="button" onClick={() => { setSearch(""); setSelected(c); }} data-testid={`my-distributor-${c.distributor_id}`}
+              <button type="button" onClick={() => { setSearch(""); setCategory(""); setSelected(c); }} data-testid={`my-distributor-${c.distributor_id}`}
                 className="flex min-h-24 flex-1 flex-col justify-between rounded-t-lg p-4 text-left hover:bg-secondary/40">
                 <span className="flex items-center gap-2.5"><LogoAvatar logo={c.distributor?.logo_url} name={name(c)} className="h-9 w-9 shrink-0 text-sm" /><span className="font-semibold">{name(c)}</span></span>
                 <span className="mt-2 flex w-full items-center justify-between text-xs text-muted-foreground">
@@ -157,19 +168,22 @@ export default function StoreDistributors() {
 
       {selected && <section>
         <div className="mb-4 flex flex-wrap items-center gap-3">
-          <Button variant="ghost" onClick={() => setSelected(null)}><ArrowLeft className="mr-2 h-4 w-4" />უკან</Button>
+          <Button variant="ghost" onClick={() => { setSelected(null); setCategory(""); }}><ArrowLeft className="mr-2 h-4 w-4" />უკან</Button>
           <h2 className="text-lg font-semibold">{name(selected)}</h2>
-                <ProductFilterBar
-                  products={products}
-                  query={search}
-                  onQueryChange={setSearch}
-                  sortBy={priceSort}
-                  onSortChange={setPriceSort}
-                  packageType={packageType}
-                  onPackageTypeChange={setPackageType}
-                  packageSize={packageSize}
-                  onPackageSizeChange={setPackageSize}
-                />
+          <ProductFilterBar
+            products={products}
+            query={search}
+            onQueryChange={setSearch}
+            sortBy={priceSort}
+            onSortChange={setPriceSort}
+            packageType={packageType}
+            onPackageTypeChange={setPackageType}
+            packageSize={packageSize}
+            onPackageSizeChange={setPackageSize}
+            category={category}
+            onCategoryChange={setCategory}
+            categories={categorySources}
+          />
         </div>
         {loadingProducts ? <p className="py-10 text-center text-sm text-muted-foreground">იტვირთება...</p>
           : visible.length === 0 ? <div className="flex flex-col items-center rounded-xl border border-dashed border-border py-16 text-center"><Package className="h-10 w-10 text-muted-foreground" /><p className="mt-3 text-sm text-muted-foreground">პროდუქტები არ მოიძებნა</p></div>
