@@ -105,7 +105,8 @@ class SocketRecorder:
 TOKEN = "live-share-token"
 ORDER = {
     "id": "order-1", "order_no": "ORD-1", "supplier_id": "supplier-1", "retailer_id": "store-1",
-    "status": "In Transit", "total": 10.0, "route_coordinates": {"lat": 41.7, "lon": 44.8},
+    "status": "In Transit", "total": 10.0, "items": [{"name": "Tea", "quantity": 2}],
+    "route_coordinates": {"lat": 41.7, "lon": 44.8},
 }
 ROUTE = {
     "id": "route-1", "supplier_id": "supplier-1", "warehouse_id": "warehouse-1",
@@ -144,6 +145,8 @@ def test_shared_driver_location_is_persisted_and_broadcast(monkeypatch):
         shared_route = client.get(f"/api/delivery-routes/shared/{TOKEN}")
         assert shared_route.status_code == 200, shared_route.text
         assert shared_route.json()["tracking_active"] is True
+        assert shared_route.json()["stops"][0]["total"] == 10.0
+        assert shared_route.json()["stops"][0]["items"] == [{"name": "Tea", "quantity": 2}]
 
         response = client.post(f"/api/delivery-routes/shared/{TOKEN}/location", json={
             "lat": 41.71, "lon": 44.81, "accuracy_meters": 12,
@@ -154,6 +157,95 @@ def test_shared_driver_location_is_persisted_and_broadcast(monkeypatch):
         assert sockets.supplier_events[0][2]["type"] == "location"
         assert sockets.order_events[0][0] == ORDER["id"]
         assert sockets.order_events[0][1]["driver_location"] == saved
+    finally:
+        teardown_function()
+
+
+def test_supplier_live_snapshot_includes_route_progress_and_owned_drivers(monkeypatch):
+    client, db, _sockets = setup(monkeypatch)
+    db.orders.rows.append({
+        "id": "order-2", "order_no": "ORD-2", "supplier_id": "supplier-1",
+        "retailer_name": "Store Two", "status": "Delivered", "total": 20.0,
+    })
+    db.delivery_routes.rows[0]["stops"].append({
+        "order_id": "order-2", "order_no": "ORD-2", "sequence": 2,
+        "lat": 41.8, "lon": 44.9, "status": "Delivered",
+    })
+    db.drivers = Collection([
+        {"id": "driver-1", "supplier_id": "supplier-1", "name": "Driver One"},
+        {"id": "driver-2", "supplier_id": "supplier-1", "name": "Driver Two"},
+        {"id": "driver-foreign", "supplier_id": "supplier-2", "name": "Foreign Driver"},
+    ])
+    supplier = {"id": "supplier-1", "role": "supplier", "supplier_access_role": "global_admin"}
+    server.app.dependency_overrides[server.get_current_user] = lambda: supplier
+    try:
+        response = client.get("/api/supplier/live-drivers")
+
+        assert response.status_code == 200, response.text
+        drivers = response.json()["drivers"]
+        active = next(driver for driver in drivers if driver["driver_id"] == "driver-1")
+        assert active["total_deliveries"] == 2
+        assert active["completed_deliveries"] == 1
+        assert active["remaining_deliveries"] == 1
+        assert active["next_stop"]["order_id"] == "order-1"
+        assert {driver["driver_id"] for driver in drivers} == {"driver-1", "driver-2"}
+    finally:
+        teardown_function()
+
+
+def test_live_route_replan_updates_only_active_owned_route(monkeypatch):
+    client, db, sockets = setup(monkeypatch)
+    db.orders.rows.append({
+        "id": "order-2", "order_no": "ORD-2", "supplier_id": "supplier-1",
+        "retailer_name": "Store Two", "status": "In Transit", "total": 20.0,
+    })
+    db.delivery_routes.rows[0]["stops"].append({
+        "order_id": "order-2", "order_no": "ORD-2", "sequence": 2,
+        "lat": 41.8, "lon": 44.9, "status": "In Transit",
+    })
+    db.orders.rows.append({
+        "id": "order-3", "order_no": "ORD-3", "supplier_id": "supplier-1",
+        "retailer_name": "Store Three", "status": "Delivered", "total": 30.0,
+    })
+    db.delivery_routes.rows[0]["stops"].append({
+        "order_id": "order-3", "order_no": "ORD-3", "sequence": 3,
+        "lat": 41.9, "lon": 45.0, "status": "Delivered",
+    })
+    supplier = {"id": "supplier-1", "role": "supplier", "supplier_access_role": "global_admin"}
+    server.app.dependency_overrides[server.get_current_user] = lambda: supplier
+    body = {
+        "origin_lat": 41.72,
+        "origin_lon": 44.82,
+        "traffic_route": {
+            "geometry": [[44.82, 41.72], [44.9, 41.8]],
+            "stop_order": ["order-2", "order-1"],
+            "distance_meters": 2500,
+            "duration_seconds": 600,
+        },
+    }
+    try:
+        invalid = client.put("/api/delivery-routes/route-1/live-plan", json={
+            **body, "traffic_route": {**body["traffic_route"], "stop_order": ["order-1"]},
+        })
+        assert invalid.status_code == 409
+
+        foreign = {"id": "supplier-2", "role": "supplier", "supplier_access_role": "global_admin"}
+        server.app.dependency_overrides[server.get_current_user] = lambda: foreign
+        unauthorized = client.put("/api/delivery-routes/route-1/live-plan", json=body)
+        assert unauthorized.status_code == 404
+
+        server.app.dependency_overrides[server.get_current_user] = lambda: supplier
+        response = client.put("/api/delivery-routes/route-1/live-plan", json=body)
+
+        assert response.status_code == 200, response.text
+        saved = db.delivery_routes.rows[0]
+        assert [stop["order_id"] for stop in saved["stops"]] == ["order-3", "order-2", "order-1"]
+        assert [stop["sequence"] for stop in saved["stops"]] == [1, 2, 3]
+        assert saved["origin"] == {"lat": 41.72, "lon": 44.82}
+        assert saved["share_token_hash"] == hashlib.sha256(TOKEN.encode()).hexdigest()
+        assert sockets.supplier_events[-1][2]["type"] == "route_updated"
+        assert sockets.supplier_events[-1][2]["remaining_deliveries"] == 2
+        assert sockets.supplier_events[-1][2]["completed_deliveries"] == 1
     finally:
         teardown_function()
 

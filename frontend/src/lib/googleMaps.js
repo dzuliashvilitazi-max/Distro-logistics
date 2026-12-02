@@ -95,3 +95,54 @@ export async function optimizeTrafficRoute(route, google, departureTime = new Da
     trafficAware: true,
   };
 }
+
+export async function optimizeRemainingTrafficRoute(driver, google) {
+  const remainingStops = (driver.deliveries || [])
+    .filter((stop) => ["Processing", "In Transit"].includes(stop.status)
+      && Number.isFinite(Number(stop.lat)) && Number.isFinite(Number(stop.lon)))
+    .sort((left, right) => left.sequence - right.sequence);
+  if (!remainingStops.length || !driver.driver_location) return null;
+
+  const waypoints = remainingStops.slice(0, -1);
+  const service = new google.maps.DirectionsService();
+  const result = await service.route({
+    origin: { lat: Number(driver.driver_location.lat), lng: Number(driver.driver_location.lon) },
+    destination: { lat: Number(remainingStops.at(-1).lat), lng: Number(remainingStops.at(-1).lon) },
+    waypoints: waypoints.map((stop) => ({
+      location: { lat: Number(stop.lat), lng: Number(stop.lon) },
+      stopover: true,
+    })),
+    optimizeWaypoints: true,
+    travelMode: google.maps.TravelMode.DRIVING,
+    drivingOptions: {
+      departureTime: new Date(),
+      trafficModel: google.maps.TrafficModel.BEST_GUESS,
+    },
+  });
+  const selectedRoute = result.routes?.[0];
+  if (result.status !== "OK" || !selectedRoute?.legs?.length || !selectedRoute.overview_path?.length) {
+    throw new Error(`Google live route optimization failed: ${result.status || "invalid response"}.`);
+  }
+  const waypointOrder = selectedRoute.waypoint_order || [];
+  if (waypointOrder.length !== waypoints.length || selectedRoute.legs.length !== remainingStops.length) {
+    throw new Error("Google live route optimization returned an incomplete stop order.");
+  }
+  if (selectedRoute.legs.some((leg) => !Number.isFinite(leg.duration_in_traffic?.value))) {
+    throw new Error("Google directions did not return traffic-adjusted travel times.");
+  }
+
+  const orderedStops = [
+    ...waypointOrder.map((index) => waypoints[index]),
+    remainingStops.at(-1),
+  ];
+  return {
+    origin_lat: Number(driver.driver_location.lat),
+    origin_lon: Number(driver.driver_location.lon),
+    traffic_route: {
+      geometry: selectedRoute.overview_path.map((point) => [point.lng(), point.lat()]),
+      stop_order: orderedStops.map((stop) => stop.order_id),
+      distance_meters: Math.round(selectedRoute.legs.reduce((total, leg) => total + (leg.distance?.value || 0), 0)),
+      duration_seconds: Math.round(selectedRoute.legs.reduce((total, leg) => total + leg.duration_in_traffic.value, 0)),
+    },
+  };
+}

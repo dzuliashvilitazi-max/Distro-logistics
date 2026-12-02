@@ -1025,6 +1025,11 @@ class TrafficRouteIn(BaseModel):
             raise ValueError("Route stop order must contain unique delivery IDs.")
         return stop_order
 
+class LiveRouteReplanIn(BaseModel):
+    origin_lat: float = Field(ge=-90, le=90)
+    origin_lon: float = Field(ge=-180, le=180)
+    traffic_route: TrafficRouteIn
+
 class RouteAssignmentIn(BaseModel):
     driver_id: str = Field(min_length=1, max_length=100)
     scheduled_at: datetime
@@ -6909,19 +6914,73 @@ async def _supplier_live_driver_snapshot(supplier_id: str, warehouse_id: Optiona
     live_drivers = []
     for route in routes:
         order_ids = [stop.get("order_id") for stop in route.get("stops", []) if stop.get("order_id")]
-        orders = await db.orders.find({
-            "id": {"$in": order_ids}, "supplier_id": supplier_id, "status": "In Transit",
-        }, {"_id": 0, "id": 1, "order_no": 1, "retailer_name": 1}).to_list(24)
-        if not orders:
+        all_route_orders = await db.orders.find({
+            "id": {"$in": order_ids}, "supplier_id": supplier_id,
+        }, {"_id": 0, "id": 1, "order_no": 1, "retailer_name": 1, "status": 1, "total": 1}).to_list(24)
+        route_orders = [order for order in all_route_orders if order.get("status") == "In Transit"]
+        orders_by_id = {order["id"]: order for order in all_route_orders}
+        deliveries = [
+            {
+                "order_id": stop.get("order_id"),
+                "order_no": orders_by_id.get(stop.get("order_id"), {}).get("order_no", stop.get("order_no", "")),
+                "retailer_name": orders_by_id.get(stop.get("order_id"), {}).get("retailer_name", stop.get("retailer_name", "")),
+                "status": orders_by_id.get(stop.get("order_id"), {}).get("status", stop.get("status", "")),
+                "total": orders_by_id.get(stop.get("order_id"), {}).get("total", 0),
+                "sequence": stop.get("sequence", 0),
+                "lat": stop.get("lat"),
+                "lon": stop.get("lon"),
+            }
+            for stop in route.get("stops", [])
+            if stop.get("order_id") in orders_by_id
+        ]
+        pending_deliveries = [
+            delivery for delivery in deliveries
+            if delivery["status"] in {"Processing", "In Transit"}
+        ]
+        if not deliveries:
             continue
         live_drivers.append({
             "route_id": route["id"], "driver_id": route.get("driver_id"),
             "driver_name": route.get("driver_name", ""), "driver_phone": route.get("driver_phone", ""),
             "warehouse_id": route.get("warehouse_id"), "driver_location": route.get("driver_location"),
+            "tracking_active": True,
             "location_updated_at": (route.get("driver_location") or {}).get("recorded_at"),
             "geometry": route.get("geometry", []),
-            "orders": orders,
+            "orders": route_orders,
+            "deliveries": deliveries,
+            "total_deliveries": len(deliveries),
+            "completed_deliveries": sum(delivery["status"] == "Delivered" for delivery in deliveries),
+            "remaining_deliveries": len(pending_deliveries),
+            "next_stop": pending_deliveries[0] if pending_deliveries else None,
         })
+
+    driver_collection = getattr(db, "drivers", None)
+    if driver_collection is not None:
+        driver_query = {"supplier_id": supplier_id}
+        if warehouse_id:
+            driver_query["warehouse_id"] = warehouse_id
+        registered_drivers = await driver_collection.find(driver_query, {"_id": 0}).to_list(500)
+        live_driver_ids = {driver.get("driver_id") for driver in live_drivers}
+        for driver in registered_drivers:
+            if driver.get("id") in live_driver_ids:
+                continue
+            live_drivers.append({
+                "route_id": None,
+                "driver_id": driver.get("id"),
+                "driver_name": driver.get("name", ""),
+                "driver_phone": driver.get("phone", ""),
+                "warehouse_id": driver.get("warehouse_id"),
+                "driver_location": None,
+                "location_updated_at": None,
+                "geometry": [],
+                "orders": [],
+                "deliveries": [],
+                "total_deliveries": 0,
+                "completed_deliveries": 0,
+                "remaining_deliveries": 0,
+                "next_stop": None,
+                "tracking_active": False,
+            })
     return live_drivers
 
 
@@ -6964,6 +7023,93 @@ async def supplier_live_driver_socket(websocket: WebSocket):
         pass
     finally:
         location_sockets.disconnect_supplier(supplier_id, websocket)
+
+
+@api.put("/delivery-routes/{route_id}/live-plan")
+async def update_active_delivery_route_plan(
+    route_id: str,
+    body: LiveRouteReplanIn,
+    warehouse_id: Optional[str] = None,
+    user: dict = Depends(require_role("supplier")),
+):
+    require_supplier_permission(user, "routes")
+    owner_id = supplier_owner_id(user)
+    selected_warehouse_id = await supplier_warehouse_id(user, warehouse_id)
+    route_query = {"id": route_id, "supplier_id": owner_id, "status": "assigned", "tracking_active": True}
+    if selected_warehouse_id:
+        route_query["warehouse_id"] = selected_warehouse_id
+    route = await db.delivery_routes.find_one(route_query, {"_id": 0, "share_token_hash": 0})
+    if not route or not route.get("started_at"):
+        raise HTTPException(404, "Active tracked route not found.")
+
+    route_stops = route.get("stops", [])
+    route_order_ids = [stop.get("order_id") for stop in route_stops if stop.get("order_id")]
+    route_orders = await db.orders.find({
+        "id": {"$in": route_order_ids}, "supplier_id": owner_id,
+    }, {"_id": 0, "id": 1, "order_no": 1, "retailer_name": 1, "status": 1, "total": 1}).to_list(24)
+    orders_by_id = {order["id"]: order for order in route_orders}
+    pending_ids = {
+        order_id for order_id, order in orders_by_id.items()
+        if order.get("status") in {"Processing", "In Transit"}
+    }
+    requested_order = body.traffic_route.stop_order
+    if len(requested_order) != len(pending_ids) or set(requested_order) != pending_ids:
+        raise HTTPException(409, "The replanned route must include every remaining delivery exactly once.")
+
+    stops_by_id = {stop.get("order_id"): stop for stop in route_stops}
+    completed_stops = []
+    for stop in route_stops:
+        order = orders_by_id.get(stop.get("order_id"), {})
+        if stop.get("order_id") not in pending_ids:
+            completed_stops.append({
+                **stop,
+                "sequence": len(completed_stops) + 1,
+                "status": order.get("status", stop.get("status", "")),
+            })
+    reordered_pending = [
+        {
+            **stops_by_id[order_id],
+            "sequence": sequence,
+            "status": orders_by_id[order_id].get("status", ""),
+        }
+        for sequence, order_id in enumerate(requested_order, start=len(completed_stops) + 1)
+    ]
+    updated = {
+        "origin": {"lat": body.origin_lat, "lon": body.origin_lon},
+        "stops": [*completed_stops, *reordered_pending],
+        "geometry": [list(point) for point in body.traffic_route.geometry],
+        "distance_meters": body.traffic_route.distance_meters,
+        "duration_seconds": body.traffic_route.duration_seconds,
+        "provider": "Google Maps · Live traffic",
+        "traffic_aware": True,
+        "updated_at": now_iso(),
+    }
+    result = await db.delivery_routes.update_one(route_query, {"$set": updated})
+    if result.modified_count != 1:
+        raise HTTPException(409, "The active route changed while it was being replanned. Refresh and retry.")
+
+    deliveries = [
+        {
+            "order_id": stop["order_id"],
+            "order_no": orders_by_id.get(stop["order_id"], {}).get("order_no", stop.get("order_no", "")),
+            "retailer_name": orders_by_id.get(stop["order_id"], {}).get("retailer_name", stop.get("retailer_name", "")),
+            "status": orders_by_id.get(stop["order_id"], {}).get("status", stop.get("status", "")),
+            "total": orders_by_id.get(stop["order_id"], {}).get("total", 0),
+            "sequence": stop.get("sequence", 0),
+            "lat": stop.get("lat"),
+            "lon": stop.get("lon"),
+        }
+        for stop in updated["stops"]
+        if stop.get("order_id") in orders_by_id
+    ]
+    await location_sockets.broadcast_supplier(owner_id, route.get("warehouse_id"), {
+        "type": "route_updated", "route_id": route_id,
+        "origin": updated["origin"], "geometry": updated["geometry"],
+        "deliveries": deliveries, "total_deliveries": len(deliveries),
+        "completed_deliveries": sum(delivery["status"] == "Delivered" for delivery in deliveries),
+        "remaining_deliveries": len(pending_ids),
+    })
+    return {**route, **updated}
 
 
 @api.post("/delivery-routes/{route_id}/reorder")
@@ -7225,6 +7371,7 @@ async def get_shared_delivery_route(share_token: str):
             "is_external": bool(stop.get("is_external") or stop.get("external_order")
                                 or order.get("external_order") or order.get("is_external")),
             "status": order.get("status", stop.get("status")),
+            "total": order.get("total", 0),
             "lifecycle_status": lifecycle_status(order) if order else "",
             "items": [
                 {"name": item.get("name", ""), "quantity": item.get("quantity", 0)}

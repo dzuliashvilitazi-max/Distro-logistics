@@ -71,6 +71,14 @@ export default function DriverRoute() {
 
   useEffect(() => {
     if (!route?.tracking_active) return undefined;
+    const timer = window.setInterval(() => {
+      reloadRoute().catch((requestError) => console.error("Could not refresh the active driver route:", requestError));
+    }, 20000);
+    return () => window.clearInterval(timer);
+  }, [route?.tracking_active, reloadRoute]);
+
+  useEffect(() => {
+    if (!route?.tracking_active) return undefined;
     if (!navigator.geolocation) {
       setGpsError(t("tracking.gpsUnavailable"));
       return undefined;
@@ -303,6 +311,7 @@ export default function DriverRoute() {
                   </button>
                   <div className="mt-2 space-y-1 pl-11 text-xs">
                     {(stop.items || []).length > 0 && <p className="text-muted-foreground"><span className="font-semibold text-foreground">{t("driver.items")}:</span> {stop.items.map((item) => `${item.name} × ${item.quantity}`).join(", ")}</p>}
+                    <p className="font-medium text-foreground"><span className="text-muted-foreground">{t("tracking.orderTotal")}:</span> ₾{Number(stop.total || 0).toFixed(2)}</p>
                     {stop.paymentStatus && (
                       <p className={stop.paymentStatus === "PAID" ? "font-semibold text-emerald-500" : "font-semibold text-amber-500"} data-testid={`stop-payment-${stop.order_id}`}>
                         {t(`pay.${stop.paymentStatus}`)}{stop.balance > 0 && ` · ${t("pay.balance")} ₾${Number(stop.balance).toFixed(2)}`}
