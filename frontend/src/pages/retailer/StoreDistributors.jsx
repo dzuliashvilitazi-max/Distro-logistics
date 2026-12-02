@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, requestErrorMessage } from "@/lib/api";
 import { LogoAvatar } from "@/components/BusinessLogo";
 import ProductImage from "@/components/ProductImage";
+import StoreOfferPrice from "@/components/StoreOfferPrice";
 import { useCart } from "@/context/CartContext";
 import { OrderDialog } from "@/pages/retailer/Catalog";
 import ProductFilterBar from "@/components/ProductFilterBar";
@@ -196,9 +197,12 @@ export default function StoreDistributors() {
                 <div className="flex flex-1 flex-col p-4">
                   <h3 className="line-clamp-2 text-sm font-semibold">{p.name}</h3>
                   <div className="mt-3">
-                    <p className="text-xl font-extrabold">₾{Number(p.price_per_unit).toFixed(2)}</p>
-                    {p.base_price != null && Number(p.base_price) !== Number(p.price_per_unit) &&
-                      <p className="font-mono text-[11px] text-muted-foreground line-through">₾{Number(p.base_price).toFixed(2)}</p>}
+                    {p.active_offer && p.active_offer_applied !== false
+                        ? <StoreOfferPrice product={p} compact /> : <>
+                          <p className="text-xl font-extrabold">₾{Number(p.price_per_unit).toFixed(2)}</p>
+                          {p.base_price != null && Number(p.base_price) !== Number(p.price_per_unit) &&
+                            <p className="font-mono text-[11px] text-muted-foreground line-through">₾{Number(p.base_price).toFixed(2)}</p>}
+                        </>}
                     <p className="font-mono text-[11px] text-muted-foreground">MOQ {p.moq}</p>
                   </div>
                   <Button className="mt-4 w-full" disabled={p.stock <= 0 || p.isLocked} onClick={() => setOrderProduct(p)} data-testid={`exclusive-order-${p.id}`}>

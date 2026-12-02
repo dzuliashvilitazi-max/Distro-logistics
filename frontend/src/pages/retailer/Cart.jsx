@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useCart } from "@/context/CartContext";
 import { useAuth } from "@/context/AuthContext";
@@ -14,11 +14,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import StoreOfferPrice from "@/components/StoreOfferPrice";
 
 const PAY_ICON = { cash: Banknote, card: CreditCard, consignment: FileClock, bank_transfer: Banknote };
 
 export default function Cart() {
-  const { items, updateQty, removeItem, clear } = useCart();
+  const { items, updateQty, refreshProducts, removeItem, clear } = useCart();
   const { user } = useAuth();
   const { activeBranch } = useStoreBranch();
   const { t } = useI18n();
@@ -33,6 +34,43 @@ export default function Cart() {
   const [cardId, setCardId] = useState(null);
   const [recentOrders, setRecentOrders] = useState([]);
   const [placing, setPlacing] = useState(false);
+  const [refreshingPrices, setRefreshingPrices] = useState(items.length > 0);
+  const [priceRefreshError, setPriceRefreshError] = useState("");
+  const [unavailableProductIds, setUnavailableProductIds] = useState([]);
+  const refreshInFlight = useRef(false);
+  const productIdsKey = [...new Set(items.map((item) => item.product_id))].sort().join("|");
+  const refreshCartPrices = useCallback(async () => {
+    if (!productIdsKey || refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    setRefreshingPrices(true);
+    try {
+      const { data } = await api.post("/cart/prices", { product_ids: productIdsKey.split("|") });
+      const returnedIds = new Set(data.map((product) => product.id));
+      refreshProducts(data);
+      setUnavailableProductIds(data.filter((product) => product.can_order === false).map((product) => product.id));
+      const missingIds = productIdsKey.split("|").filter((productId) => !returnedIds.has(productId));
+      setUnavailableProductIds((current) => [...new Set([...current, ...missingIds])]);
+      setPriceRefreshError("");
+    } catch (requestError) {
+      setPriceRefreshError("მიმდინარე ფასები ვერ განახლდა. კალათის შეკვეთამდე ხელახლა სცადეთ.");
+    } finally {
+      refreshInFlight.current = false;
+      setRefreshingPrices(false);
+    }
+  }, [productIdsKey, refreshProducts]);
+
+  useEffect(() => {
+    if (!productIdsKey) {
+      setRefreshingPrices(false);
+      setPriceRefreshError("");
+      setUnavailableProductIds([]);
+      return undefined;
+    }
+    void refreshCartPrices();
+    const timer = window.setInterval(refreshCartPrices, 30000);
+    return () => window.clearInterval(timer);
+  }, [productIdsKey, refreshCartPrices]);
+
   useEffect(() => {
     api.get("/payments/cards").then((r) => {
       const list = r.data.cards || [];
@@ -43,6 +81,7 @@ export default function Cart() {
   }, []);
   const lines = useMemo(() => items.map((i) => ({ ...i, unit: tierPrice(i, i.quantity), subtotal: tierPrice(i, i.quantity) * i.quantity })), [items]);
   const total = lines.reduce((s, l) => s + l.subtotal, 0);
+  const pricesReady = !refreshingPrices && !priceRefreshError && unavailableProductIds.length === 0;
   const groups = useMemo(() => {
     const bySupplier = new Map();
     for (const l of lines) {
@@ -157,7 +196,7 @@ export default function Cart() {
             <section key={group.id} data-testid={`cart-group-${group.id}`} className="space-y-3">
               <div className="flex items-center justify-between rounded-lg bg-secondary/50 px-4 py-2">
                 <h2 className="text-sm font-semibold">{group.name}</h2>
-                <span className="font-mono text-xs text-muted-foreground" data-testid={`cart-group-total-${group.id}`}>₾{group.subtotal.toFixed(2)}</span>
+                <span className="font-mono text-xs text-muted-foreground" data-testid={`cart-group-total-${group.id}`}>{pricesReady ? `₾${group.subtotal.toFixed(2)}` : "—"}</span>
               </div>
           {group.lines.map((l) => (
             <div key={l.product_id} data-testid={`cart-item-${l.product_id}`} className="flex gap-4 rounded-xl border border-border bg-card p-4">
@@ -165,7 +204,10 @@ export default function Cart() {
               <div className="min-w-0 flex-1">
                 <p className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">{l.supplier_name}</p>
                 <h3 className="truncate text-sm font-semibold">{l.name}</h3>
-                <p className="mt-0.5 text-sm text-muted-foreground">₾{l.unit.toFixed(2)} {t("catalog.perUnit")} · {t("catalog.moq")} {l.moq}</p>
+                {!pricesReady ? <p className="mt-0.5 text-xs text-muted-foreground">ფასი მოწმდება სერვერთან...</p> : l.active_offer && l.active_offer_applied !== false
+                  ? <div className="mt-2"><StoreOfferPrice product={l} quantity={l.quantity} compact /></div>
+                  : <p className="mt-0.5 text-sm text-muted-foreground">₾{l.unit.toFixed(2)} {t("catalog.perUnit")} · {t("catalog.moq")} {l.moq}</p>}
+                {unavailableProductIds.includes(l.product_id) && <p className="mt-1 text-xs text-rose-500" role="alert">პროდუქტი ამ დისტრიბუტორისგან შეკვეთისთვის ხელმისაწვდომი აღარ არის.</p>}
                 <div className="mt-2 flex items-center gap-2">
                   <Button variant="outline" size="icon" className="h-8 w-8" onClick={() => updateQty(l.product_id, Math.max(1, l.quantity - 10))} data-testid={`cart-minus-${l.product_id}`}><Minus className="h-3.5 w-3.5" /></Button>
                   <Input type="number" value={l.quantity} onChange={(e) => updateQty(l.product_id, Math.max(1, parseInt(e.target.value) || 1))} className="h-8 w-20 text-center" data-testid={`cart-qty-${l.product_id}`} />
@@ -174,7 +216,7 @@ export default function Cart() {
               </div>
               <div className="flex flex-col items-end justify-between">
                 <Button variant="ghost" size="icon" className="text-muted-foreground hover:text-rose-500" onClick={() => removeItem(l.product_id)} data-testid={`cart-remove-${l.product_id}`}><Trash2 className="h-4 w-4" /></Button>
-                <p className="text-lg font-bold">₾{l.subtotal.toFixed(2)}</p>
+                <p className="text-lg font-bold">{pricesReady ? `₾${l.subtotal.toFixed(2)}` : "—"}</p>
               </div>
             </div>
           ))}
@@ -225,12 +267,14 @@ export default function Cart() {
             </div>
             <div><Label htmlFor="notes">{t("checkout.orderNotes")}</Label><Textarea id="notes" value={notes} onChange={(e) => setNotes(e.target.value)} className="mt-1.5" rows={2} data-testid="checkout-notes" placeholder={t("checkout.notesPlaceholder")} /></div>
             <div className="border-t border-border pt-3">
+              {priceRefreshError && <p className="mb-2 text-sm text-rose-500" role="alert">{priceRefreshError}<Button type="button" size="sm" variant="outline" className="ml-2" onClick={refreshCartPrices}>ხელახლა ცდა</Button></p>}
+              {refreshingPrices && <p className="mb-2 text-xs text-muted-foreground" role="status">მიმდინარე ფასები ახლდება...</p>}
               <div className="flex items-center justify-between text-sm text-muted-foreground"><span>{t("checkout.items")}</span><span>{lines.length}</span></div>
               {groups.length > 1 && <p className="mt-1 text-xs text-muted-foreground" data-testid="split-notice">შეკვეთა ავტომატურად გაიყოფა {groups.length} დისტრიბუტორზე — თითოეულს ექნება საკუთარი ინვოისი და თანხა.</p>}
-              <div className="mt-2 flex items-center justify-between"><span className="text-base font-semibold">{t("checkout.orderTotal")}</span><span className="text-2xl font-extrabold" data-testid="cart-total">₾{total.toFixed(2)}</span></div>
+              <div className="mt-2 flex items-center justify-between"><span className="text-base font-semibold">{t("checkout.orderTotal")}</span><span className="text-2xl font-extrabold" data-testid="cart-total">{pricesReady ? `₾${total.toFixed(2)}` : "—"}</span></div>
             </div>
-            <Button className="h-12 w-full text-base" onClick={checkout} disabled={placing} data-testid="place-order-btn">
-              {placing ? <Loader2 className="h-5 w-5 animate-spin" /> : <><Truck className="mr-2 h-5 w-5" /> {t("checkout.placeOrder")}</>}
+            <Button className="h-12 w-full text-base" onClick={checkout} disabled={placing || refreshingPrices || Boolean(priceRefreshError) || unavailableProductIds.length > 0} data-testid="place-order-btn">
+              {placing || refreshingPrices ? <Loader2 className="h-5 w-5 animate-spin" /> : <><Truck className="mr-2 h-5 w-5" /> {t("checkout.placeOrder")}</>}
             </Button>
           </div>
         </div>

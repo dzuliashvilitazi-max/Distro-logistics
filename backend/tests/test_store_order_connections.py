@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -84,6 +85,31 @@ def test_approved_connection_uses_custom_price_not_client_price(order_client):
     assert order["total"] == 37.5
     stored = asyncio.run(database.orders.find_one({"id": order["id"]}))
     assert stored["items"][0]["unit_price"] == 7.5
+
+
+def test_active_store_offer_price_is_charged_and_regular_partner_price_is_listed(order_client):
+    client, database = order_client
+    asyncio.run(database.store_distributor_connections.insert_one({
+        "id": "connection-offer", "store_id": "store-1", "distributor_id": "distributor-1",
+        "status": "APPROVED", "discount_percent": 0,
+    }))
+    expires_at = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    asyncio.run(database.product_offers.insert_one({
+        "id": "offer-1", "product_id": "product-1", "distributor_id": "distributor-1",
+        "store_id": "store-1", "offer_price": 5.0, "status": "active",
+        "created_at": datetime.now(timezone.utc).isoformat(), "expiresAt": expires_at,
+    }))
+
+    response = client.post("/api/orders", json=ORDER_BODY)
+
+    assert response.status_code == 200, response.text
+    order = response.json()["orders"][0]
+    assert order["items"][0]["unit_price"] == 5.0
+    assert order["items"][0]["list_price"] == 7.5
+    assert order["total"] == 25.0
+    stored = asyncio.run(database.orders.find_one({"id": order["id"]}))
+    assert stored["items"][0]["unit_price"] == 5.0
+    assert stored["items"][0]["list_price"] == 7.5
 
 
 def test_frozen_approved_connection_cannot_place_order(order_client):

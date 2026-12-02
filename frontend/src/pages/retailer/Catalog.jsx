@@ -25,6 +25,7 @@ import { CityMultiSelect } from "@/components/CityMultiSelect";
 import { isAllCities } from "@/lib/cities";
 import SmartInventoryWidget from "@/components/SmartInventoryWidget";
 import PromoCountdown from "@/components/PromoCountdown";
+import StoreOfferPrice from "@/components/StoreOfferPrice";
 
 export default function Catalog() {
   const { t } = useI18n();
@@ -357,6 +358,7 @@ export default function Catalog() {
                 const orderBlocked = Boolean(p.order_blocked || storeConnection?.order_blocked);
                 const blockReason = p.order_block_reason || storeConnection?.order_blocked_reason;
                 const blockDebt = p.order_blocked_debt_amount ?? storeConnection?.order_blocked_debt_amount;
+                const storeOfferActive = Boolean(p.active_offer && p.active_offer_applied !== false);
                 const canOrder = approvedIds.includes(p.supplier_id) && !orderBlocked;
                 const isPending = pendingIds.includes(p.supplier_id);
                 return (
@@ -364,7 +366,7 @@ export default function Catalog() {
                     <div className="relative aspect-[4/3] overflow-hidden bg-secondary">
                       <ProductImage image={p.image} name={p.name} category={p.category} alt={p.name} className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105" />
                       <Badge className="absolute left-3 top-3 bg-background/90 text-foreground backdrop-blur">{t(categoryKey(p.category))}</Badge>
-                      {p.is_promo && <Badge className="absolute bottom-3 left-3 bg-rose-600 text-white" data-testid={`promo-badge-${p.id}`}>აქციაშია</Badge>}
+                      {p.is_promo && !storeOfferActive && <Badge className="absolute bottom-3 left-3 bg-rose-600 text-white" data-testid={`promo-badge-${p.id}`}>აქციაშია</Badge>}
                       {p.stock <= 0 ? <Badge className="absolute right-3 top-3 bg-rose-500 text-white">{t("catalog.outOfStock")}</Badge>
                         : p.stock < 50 ? <Badge className="absolute right-3 top-3 bg-processing text-background">{t("catalog.low")}: {p.stock}</Badge> : null}
                     </div>
@@ -373,7 +375,7 @@ export default function Catalog() {
                       <h3 className="mt-1 line-clamp-2 text-sm font-semibold leading-snug">{p.name}</h3>
                       <div className="mt-3 flex flex-wrap items-end justify-between gap-2">
                         <div className="min-w-0">
-                          {p.is_promo && p.active_promotion ? (
+                          {storeOfferActive ? <StoreOfferPrice product={p} /> : p.is_promo && p.active_promotion ? (
                             <>
                               <p className="flex flex-wrap items-baseline gap-x-2">
                                 <span className="text-sm text-muted-foreground line-through" data-testid={`promo-old-price-${p.id}`}>₾{Number(p.base_price).toFixed(2)}</span>

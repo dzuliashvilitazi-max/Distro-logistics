@@ -828,6 +828,17 @@ class OrderIn(BaseModel):
     branch_id: Optional[str] = Field(default=None, max_length=100)
     card_id: Optional[str] = Field(default=None, max_length=64)
 
+class CartPriceRefreshIn(BaseModel):
+    product_ids: List[str] = Field(min_length=1, max_length=200)
+
+    @field_validator("product_ids")
+    @classmethod
+    def validate_cart_product_ids(cls, values: List[str]) -> List[str]:
+        normalized = [value.strip() for value in values if isinstance(value, str) and value.strip()]
+        if not normalized or len(normalized) != len(values) or len(set(normalized)) != len(normalized):
+            raise ValueError("Product IDs must be non-empty and unique.")
+        return normalized
+
 class OrderInvoiceShareIn(BaseModel):
     email: Optional[EmailStr] = None
 
@@ -2866,6 +2877,16 @@ async def _apply_partner_pricing(products: List[dict], store_id: str) -> List[di
             continue
         base_price = moneylib.q(product.get("price_per_unit") or 0)
         offer = offers.get((distributor_id, product["id"]))
+        regular_discount = approved[distributor_id]
+        regular_price = custom.get(product["id"])
+        regular_tiers = []
+        if regular_price is None:
+            factor = Decimal(1) - regular_discount / Decimal(100)
+            regular_price = moneylib.q(base_price * factor)
+            regular_tiers = [
+                {**tier, "price": moneylib.as_json(moneylib.q(moneylib.dec(tier.get("price", 0)) * factor))}
+                for tier in product.get("tier_pricing") or []
+            ]
         has_personal_price = True
         if offer:
             price = moneylib.q(offer["offer_price"])
@@ -2873,20 +2894,19 @@ async def _apply_partner_pricing(products: List[dict], store_id: str) -> List[di
             product["active_offer"] = {
                 "offer_price": moneylib.as_json(price), "created_at": offer.get("created_at"),
                 "expiresAt": offer.get("expiresAt"),
+                "regular_price": moneylib.as_json(regular_price),
+                "regular_tier_pricing": regular_tiers,
             }
         elif product["id"] in custom:
             price = custom[product["id"]]
             product["tier_pricing"] = []
         else:
-            has_personal_price = approved[distributor_id] > 0
-            factor = Decimal(1) - approved[distributor_id] / Decimal(100)
-            price = moneylib.q(base_price * factor)
-            product["tier_pricing"] = [
-                {**t, "price": moneylib.as_json(moneylib.q(moneylib.dec(t.get("price", 0)) * factor))}
-                for t in product.get("tier_pricing") or []
-            ]
+            has_personal_price = regular_discount > 0
+            price = regular_price
+            product["tier_pricing"] = regular_tiers
         promo = promos.get(product["id"])
         product["is_promo"] = False
+        store_offer_applied = bool(offer)
         if promo:
             promo_price = moneylib.q(promo["promo_price"])
             product["is_promo"] = True
@@ -2898,6 +2918,7 @@ async def _apply_partner_pricing(products: List[dict], store_id: str) -> List[di
             if not has_personal_price or price >= promo_price:
                 price = promo_price
                 product["tier_pricing"] = []
+                store_offer_applied = False
         product["base_price"] = moneylib.as_json(base_price)
         product["price"] = moneylib.as_json(price)
         product["price_per_unit"] = moneylib.as_json(price)
@@ -2905,6 +2926,8 @@ async def _apply_partner_pricing(products: List[dict], store_id: str) -> List[di
         product["isLocked"] = bool(block)
         product["can_order"] = not bool(block)
         product["connection_status"] = "APPROVED"
+        if offer:
+            product["active_offer_applied"] = store_offer_applied
         product["order_blocked"] = bool(block)
         if block:
             product["order_block_reason"] = block.get("order_blocked_reason", "")
@@ -2944,12 +2967,55 @@ async def require_approved_distributor_connections(store_id: str, distributor_id
         })
 
 
+@api.post("/cart/prices")
+async def refresh_cart_product_prices(
+    body: CartPriceRefreshIn,
+    user: dict = Depends(require_role("retailer")),
+):
+    store_id = store_owner_id(user)
+    products = await db.products.find(
+        {"id": {"$in": body.product_ids}}, {"_id": 0},
+    ).to_list(len(body.product_ids))
+    priced_products = await _apply_partner_pricing(products, store_id)
+    return [{
+        "id": product["id"],
+        "supplier_id": product.get("supplier_id"),
+        "supplier_name": product.get("supplier_name", ""),
+        "name": product.get("name", ""),
+        "image": product.get("image", ""),
+        "moq": product.get("moq", 1),
+        "stock": product.get("stock", 0),
+        "price_per_unit": product.get("price_per_unit", 0),
+        "tier_pricing": product.get("tier_pricing", []),
+        "base_price": product.get("base_price"),
+        "active_offer": product.get("active_offer"),
+        "active_offer_applied": product.get("active_offer_applied", False),
+        "is_promo": product.get("is_promo", False),
+        "active_promotion": product.get("active_promotion"),
+        "can_order": product.get("can_order", False),
+        "order_blocked": product.get("order_blocked", False),
+        "order_block_reason": product.get("order_block_reason", ""),
+        "order_blocked_debt_amount": product.get("order_blocked_debt_amount", 0),
+    } for product in priced_products]
+
+
 def store_order_unit_price(product: dict, quantity: int) -> float:
     unit_price = moneylib.q(product.get("price_per_unit", product.get("price", 0)))
     for tier in sorted(product.get("tier_pricing") or [], key=lambda entry: int(entry.get("min_qty", 0))):
         if quantity >= int(tier.get("min_qty", 0)):
             unit_price = moneylib.q(tier.get("price", unit_price))
     return moneylib.as_json(unit_price)
+
+
+def store_order_list_price(product: dict, quantity: int, raw_product: Optional[dict] = None) -> float:
+    offer = product.get("active_offer")
+    if offer and product.get("active_offer_applied"):
+        regular_product = {
+            "price_per_unit": offer.get("regular_price", product.get("base_price", 0)),
+            "tier_pricing": offer.get("regular_tier_pricing", []),
+        }
+        return store_order_unit_price(regular_product, quantity)
+    return store_order_unit_price(raw_product or product, quantity)
 
 
 @api.post("/connections/request", status_code=201)
@@ -4185,7 +4251,7 @@ async def create_order(body: OrderIn, user: dict = Depends(require_store_permiss
             "name": product.get("name", submitted_item.name),
             "image": product.get("image", submitted_item.image),
             "unit_price": store_order_unit_price(product, submitted_item.quantity),
-            "list_price": store_order_unit_price(raw_products[submitted_item.product_id], submitted_item.quantity),
+            "list_price": store_order_list_price(product, submitted_item.quantity, raw_products[submitted_item.product_id]),
         }))
     frozen = await db.users.find({"id": {"$in": list(supplier_ids)}, "billing_frozen": True}, {"_id": 0}).to_list(100)
     if frozen:
@@ -4617,8 +4683,9 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
             "checkout_unit_price": store_order_unit_price(
                 product, next(item.quantity for item in body.items if item.product_id == product["id"]),
             ),
-            "checkout_list_price": store_order_unit_price(
-                raw_products[product["id"]], next(item.quantity for item in body.items if item.product_id == product["id"]),
+            "checkout_list_price": store_order_list_price(
+                product, next(item.quantity for item in body.items if item.product_id == product["id"]),
+                raw_products[product["id"]],
             ),
         }
         for product in priced_products

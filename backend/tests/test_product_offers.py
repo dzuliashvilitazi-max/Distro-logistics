@@ -77,6 +77,9 @@ def setup(monkeypatch, existing_offers=()):
         store_distributor_connections=Collection([{
             "store_id": STORE["id"], "distributor_id": SUPPLIER["id"],
             "status": "APPROVED", "discount_percent": 0,
+        }, {
+            "store_id": "store-2", "distributor_id": SUPPLIER["id"],
+            "status": "APPROVED", "discount_percent": 0,
         }]),
         custom_prices=Collection(),
         product_offers=Collection(existing_offers),
@@ -114,6 +117,12 @@ def test_offer_expiry_cancel_and_catalog_price_reversion(monkeypatch):
         priced = asyncio.run(server._apply_partner_pricing([dict(PRODUCT)], STORE["id"]))
         assert priced[0]["price_per_unit"] == 7.5
         assert priced[0]["active_offer"]["expiresAt"] == offer["expiresAt"]
+        assert priced[0]["active_offer"]["regular_price"] == 10.0
+        assert priced[0]["active_offer_applied"] is True
+
+        other_store = asyncio.run(server._apply_partner_pricing([dict(PRODUCT)], "store-2"))
+        assert other_store[0]["price_per_unit"] == 10.0
+        assert "active_offer" not in other_store[0]
 
         cancelled = client.delete(f"/api/supplier/offers/{offer['id']}")
         assert cancelled.status_code == 200, cancelled.text
@@ -140,5 +149,27 @@ def test_expired_offer_is_marked_and_standard_price_is_used(monkeypatch):
         assert "active_offer" not in priced[0]
         assert database.product_offers.rows[0]["status"] == "expired"
         assert database.product_offer_history.rows[0]["action"] == "expired"
+    finally:
+        teardown_function()
+
+
+def test_cart_price_refresh_returns_store_specific_active_offer(monkeypatch):
+    client, database = setup(monkeypatch, [{
+        "id": "offer-1", "distributor_id": SUPPLIER["id"], "store_id": STORE["id"],
+        "product_id": PRODUCT["id"], "offer_price": 6.5,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "expiresAt": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        "status": "active",
+    }])
+    server.app.dependency_overrides[server.get_current_user] = lambda: STORE
+    try:
+        response = client.post("/api/cart/prices", json={"product_ids": [PRODUCT["id"]]})
+
+        assert response.status_code == 200, response.text
+        product = response.json()[0]
+        assert product["price_per_unit"] == 6.5
+        assert product["active_offer_applied"] is True
+        assert product["active_offer"]["regular_price"] == 10.0
+        assert product["active_offer"]["offer_price"] == 6.5
     finally:
         teardown_function()
