@@ -85,11 +85,11 @@ export default function StoreDistributors() {
       .catch((error) => toast.error(requestErrorMessage(error)))
       .finally(() => live && setLoadingProducts(false));
     api.get("/categories/options")
-        .then(({ data }) => {
-          if (!live) return;
-          setCategorySources(Array.isArray(data) ? data : []);
-          setCategory("");
-        })
+      .then(({ data }) => {
+        if (!live) return;
+        setCategorySources(Array.isArray(data) ? data : []);
+        setCategory("");
+      })
       .catch(() => live && setCategorySources([]));
     return () => { live = false; };
   }, [selected]);
