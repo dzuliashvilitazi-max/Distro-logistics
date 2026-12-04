@@ -432,9 +432,9 @@ export default function DeliveryRoute() {
             </div>
             <span className="rounded-full border border-border px-2.5 py-1 font-mono text-xs text-muted-foreground">{savedRoutesForDate.length}</span>
           </div>
-          <div className="mt-4 flex gap-2 overflow-x-auto pb-1">
+          <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
             {savedRoutesForDate.map((savedRoute) => (
-              <div key={savedRoute.id} className={`flex min-w-56 items-center gap-2 rounded-lg border p-2 ${
+              <div key={savedRoute.id} className={`flex min-w-0 items-center gap-2 rounded-lg border p-2 ${
                 route?.id === savedRoute.id ? "border-processing/50 bg-processing/10" : "border-border bg-secondary/30"
               }`}>
                 <button

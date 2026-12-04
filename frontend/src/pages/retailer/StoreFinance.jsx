@@ -158,7 +158,7 @@ export default function StoreFinance() {
                 <FileText className="mr-1.5 h-4 w-4" />{t("finance.statement")}
               </Button>
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               <Metric label={t("finance.outstanding")} value={money(account.outstanding_balance)} tone="text-rose-500" />
               <Metric label={t("finance.creditLimit")} value={money(account.credit_limit)} />
               <Metric label={t("finance.availableCredit")} value={money(account.available_credit)} tone="text-primary" />

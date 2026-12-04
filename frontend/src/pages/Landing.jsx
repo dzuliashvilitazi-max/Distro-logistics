@@ -68,12 +68,12 @@ export default function Landing() {
   return (
     <div className="min-h-screen bg-background text-foreground">
       <header className="sticky top-0 z-40 border-b border-border bg-background/80 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-3 sm:flex-nowrap sm:px-6 sm:py-3.5 lg:px-8">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-3 sm:px-6 sm:py-3.5 lg:px-8">
           <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
             <img src={logo} alt="Distro Logistics" className="h-9 w-9 shrink-0 object-contain sm:h-10 sm:w-10" />
             <p className="truncate whitespace-nowrap text-base font-extrabold tracking-tight sm:text-lg">Distro<span className="text-primary">Logistics</span></p>
           </div>
-          <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
+          <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1 sm:gap-2">
             <PublicLangSwitcher />
             {user ? (
               <Link to="/"><Button data-testid="go-dashboard-btn">{t("land.goToDashboard")} <ArrowRight className="ml-1.5 h-4 w-4" /></Button></Link>
@@ -100,7 +100,7 @@ export default function Landing() {
             <div className="mt-8 flex flex-wrap gap-3">
               <Link to="/register"><Button size="lg" className="h-12 px-6 text-base" data-testid="hero-start-btn">{t("land.startDistributing")} <ArrowRight className="ml-1.5 h-4.5 w-4.5" /></Button></Link>
             </div>
-            <div className="mt-10 grid max-w-lg grid-cols-3 gap-4 border-t border-border pt-6 sm:gap-8">
+            <div className="mt-10 grid max-w-lg grid-cols-2 gap-3 border-t border-border pt-6 sm:grid-cols-3 sm:gap-8">
               {[[publicStats?.user_role_count, "land.statRoles"], [publicStats?.active_product_count, "land.statProducts"], [publicStats?.order_status_count, "land.statStates"]].map(([value, label]) => (
                 <div key={label} className="min-w-0"><p className="text-3xl font-extrabold leading-none text-foreground">{Number.isInteger(value) ? value : statsError ? "—" : "…"}</p><p className="mt-2 break-words font-mono text-[11px] uppercase leading-snug tracking-wider text-muted-foreground sm:text-xs">{t(label)}</p></div>
               ))}
@@ -133,9 +133,9 @@ export default function Landing() {
 
       <footer className="border-t border-border">
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-4 px-4 py-8 sm:flex-row sm:px-6 lg:px-8">
-          <div className="flex flex-col gap-1.5">
-            <p className="font-mono text-xs text-muted-foreground">{t("land.footer")}</p>
-            <div className="flex gap-4 text-xs">
+          <div className="min-w-0 flex flex-col gap-1.5">
+            <p className="break-words font-mono text-xs text-muted-foreground">{t("land.footer")}</p>
+            <div className="flex min-w-0 flex-wrap gap-x-4 gap-y-2 text-xs">
               <Link to="/terms" className="text-muted-foreground transition-colors hover:text-primary hover:underline" data-testid="footer-terms-link">{t("auth.terms")}</Link>
               <Link to="/privacy" className="text-muted-foreground transition-colors hover:text-primary hover:underline" data-testid="footer-privacy-link">{t("auth.privacy")}</Link>
               <Link to="/distributor-agreement" className="text-muted-foreground transition-colors hover:text-primary hover:underline" data-testid="footer-distributor-agreement-link">{t("auth.distributorAgreement")}</Link>

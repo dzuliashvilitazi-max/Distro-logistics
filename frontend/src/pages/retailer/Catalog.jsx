@@ -290,12 +290,12 @@ export default function Catalog() {
 
       {!selectedCategory && <section>
         <h2 className="mb-3 text-lg font-semibold">{t("catalog.categories")}</h2>
-        {visibleCategories.length ? <div className="flex min-w-0 gap-2 overflow-x-auto pb-2" data-testid="catalog-category-quick-pick">
+        {visibleCategories.length ? <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4" data-testid="catalog-category-quick-pick">
           {visibleCategories.map((item, index) => (
             <button key={`${item}-${index}`} type="button" onClick={() => setSelectedCategory(item)} data-testid={`category-${item.replace(/\s|&/g, "-")}`}
-              className="flex min-h-16 min-w-44 shrink-0 items-center gap-3 rounded-lg border border-border bg-card p-2 pr-4 text-left text-sm font-semibold transition-colors hover:border-primary/50 hover:bg-secondary/40">
+              className="flex min-h-16 min-w-0 items-center gap-3 rounded-lg border border-border bg-card p-2 pr-4 text-left text-sm font-semibold transition-colors hover:border-primary/50 hover:bg-secondary/40">
               <ProductImage image={categoryImages[item]} name={item} category={item} alt="" className="h-12 w-12 shrink-0 rounded-md object-cover" />
-              <span className="flex-1">{t(categoryKey(item))}</span><span aria-hidden="true">›</span>
+              <span className="min-w-0 flex-1 break-words">{t(categoryKey(item))}</span><span aria-hidden="true">›</span>
             </button>
           ))}
         </div> : <p className="py-10 text-center text-sm text-muted-foreground">{t("catalog.noMatch")}</p>}
@@ -494,17 +494,17 @@ export function OrderDialog({ product, onClose, onAdd }) {
       <DialogContent className="bg-card sm:max-w-lg">
         <DialogHeader><DialogTitle className="pr-6 text-left">{product.name}</DialogTitle><DialogDescription className="text-left">{t("catalog.supplierLabel")}: {product.supplier_name}</DialogDescription></DialogHeader>
         <div className="space-y-4">
-          <div className="flex gap-4">
+          <div className="flex flex-col gap-4 sm:flex-row">
             <ProductImage image={product.image} name={product.name} category={product.category} alt={product.name} className="h-24 w-24 rounded-lg border border-border object-cover" />
-            <div className="text-sm text-muted-foreground">
-              <p>{product.description}</p>
+            <div className="min-w-0 text-sm text-muted-foreground">
+              <p className="break-words">{product.description}</p>
               <p className="mt-2 font-mono text-xs">{t("catalog.inStock")}: {product.stock} {t("common.units")}</p>
             </div>
           </div>
 
           <div className="rounded-lg border border-border p-3">
             <p className="mb-2 font-mono text-[11px] uppercase tracking-wider text-muted-foreground">{t("catalog.volumeTierPricing")}</p>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               {tiers.map((tier) => (
                 <div key={tier.min_qty} className={cn("rounded-md border p-2 text-center", qty >= tier.min_qty ? "border-primary bg-primary/10" : "border-border")}>
                   <p className="font-mono text-[11px] text-muted-foreground">{tier.min_qty}+ {t("common.units")}</p>
@@ -516,7 +516,7 @@ export function OrderDialog({ product, onClose, onAdd }) {
 
           <div>
             <p className="mb-2 font-mono text-[11px] uppercase tracking-wider text-muted-foreground">{t("catalog.quantity")}</p>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button variant="outline" size="icon" onClick={() => setQty((q) => Math.max(1, q - 10))} data-testid="qty-minus"><Minus className="h-4 w-4" /></Button>
               <Input type="number" value={qty} onChange={(e) => setQty(Math.max(1, parseInt(e.target.value) || 1))} className="text-center font-bold" data-testid="qty-input" />
               <Button variant="outline" size="icon" onClick={() => setQty((q) => q + 10)} data-testid="qty-plus"><Plus className="h-4 w-4" /></Button>
