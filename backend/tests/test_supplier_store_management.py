@@ -1,9 +1,12 @@
 from datetime import datetime, timedelta, timezone
 
 import asyncio
+import sys
+from pathlib import Path
 from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 
 SUPPLIER = {
@@ -99,6 +102,38 @@ def test_store_management_handles_empty_history_and_zero_debt(monkeypatch):
         assert data["statistics"]["last_order_at"] is None
         assert data["credit"]["outstanding_balance"] == 0
         assert data["credit"]["overdue_balance"] == 0
+    finally:
+        teardown_function()
+
+
+def test_partner_list_exposes_live_order_debt_and_individual_pricing(monkeypatch):
+    client, database, _sent_sms = install(monkeypatch)
+    try:
+        response = client.get("/api/connections/partners", params={"status": "APPROVED"})
+        assert response.status_code == 200, response.text
+        store = response.json()[0]
+        assert store["order_count"] == 2
+        assert store["outstanding_balance"] == 80
+        assert store["has_individual_prices"] is True
+
+        asyncio.run(database.orders.update_one(
+            {"id": "delivered-1"}, {"$set": {"amount_paid": 100}},
+        ))
+        paid = client.get("/api/connections/partners", params={"status": "APPROVED"}).json()[0]
+        assert paid["outstanding_balance"] == 0
+
+        asyncio.run(database.store_distributor_connections.update_one(
+            {"id": "connection-1"}, {"$set": {"discount_percent": 0}},
+        ))
+        standard = client.get("/api/connections/partners", params={"status": "APPROVED"}).json()[0]
+        assert standard["has_individual_prices"] is False
+
+        asyncio.run(database.custom_prices.insert_one({
+            "id": "custom-price-1", "distributor_id": "supplier-1",
+            "store_id": "store-1", "product_id": "product-1", "custom_price": 7.5,
+        }))
+        individual = client.get("/api/connections/partners", params={"status": "APPROVED"}).json()[0]
+        assert individual["has_individual_prices"] is True
     finally:
         teardown_function()
 

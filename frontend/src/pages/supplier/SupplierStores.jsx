@@ -41,6 +41,10 @@ export default function SupplierStores() {
   const [offers, setOffers] = useState([]);
   const [offerHistory, setOfferHistory] = useState([]);
   const [offerBusyId, setOfferBusyId] = useState("");
+  const [debtFilter, setDebtFilter] = useState("all");
+  const [orderFilter, setOrderFilter] = useState("all");
+  const [orderSort, setOrderSort] = useState("none");
+  const [pricingFilter, setPricingFilter] = useState("all");
 
   const remove = async () => {
     setBusyId(deleting.store_id);
@@ -105,11 +109,32 @@ export default function SupplierStores() {
   };
 
   const rows = tab === "PENDING" ? pending : active;
+  const visibleRows = useMemo(() => {
+    if (tab !== "APPROVED") return rows;
+    const filtered = rows.filter((connection) => {
+      const debt = Number(connection.outstanding_balance || 0);
+      const orderCount = Number(connection.order_count || 0);
+      if (debtFilter === "debt" && debt <= 0) return false;
+      if (debtFilter === "clear" && debt > 0) return false;
+      if (orderFilter === "none" && orderCount !== 0) return false;
+      if (orderFilter === "up_to_ten" && (orderCount === 0 || orderCount > 10)) return false;
+      if (orderFilter === "over_ten" && orderCount <= 10) return false;
+      if (pricingFilter === "individual" && !connection.has_individual_prices) return false;
+      if (pricingFilter === "standard" && connection.has_individual_prices) return false;
+      return true;
+    });
+    if (orderSort === "none") return filtered;
+    const direction = orderSort === "desc" ? -1 : 1;
+    return filtered.sort((left, right) => (
+      (Number(left.order_count || 0) - Number(right.order_count || 0)) * direction
+      || storeName(left).localeCompare(storeName(right), "ka")
+    ));
+  }, [rows, tab, debtFilter, orderFilter, orderSort, pricingFilter]);
 
   return (
     <div>
       <div className="mb-6">
-        <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">ჩემი მაღაზიები</h1>
+        <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">ჩემი ობიექტები</h1>
         <p className="mt-1 text-sm text-muted-foreground">მართეთ პარტნიორი მაღაზიები და მათი ინდივიდუალური ფასები.</p>
       </div>
 
@@ -127,6 +152,42 @@ export default function SupplierStores() {
         )}
       </div>}
 
+      {!detailStore && tab === "APPROVED" && active.length > 0 && <div className="mb-4 grid grid-cols-1 gap-3 rounded-lg border border-border bg-card/60 p-3 sm:grid-cols-2 xl:grid-cols-4">
+        <label className="space-y-1 text-xs text-muted-foreground">
+          <span>დავალიანება</span>
+          <select aria-label="ფილტრი დავალიანებით" data-testid="store-debt-filter" className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground" value={debtFilter} onChange={(event) => setDebtFilter(event.target.value)}>
+            <option value="all">ყველა ობიექტი</option>
+            <option value="debt">აქვს დავალიანება</option>
+            <option value="clear">დავალიანება არ აქვს</option>
+          </select>
+        </label>
+        <label className="space-y-1 text-xs text-muted-foreground">
+          <span>შეკვეთების რაოდენობა</span>
+          <select aria-label="ფილტრი შეკვეთების რაოდენობით" data-testid="store-order-filter" className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground" value={orderFilter} onChange={(event) => setOrderFilter(event.target.value)}>
+            <option value="all">ყველა რაოდენობა</option>
+            <option value="none">0 შეკვეთა</option>
+            <option value="up_to_ten">1-10 შეკვეთა</option>
+            <option value="over_ten">10-ზე მეტი შეკვეთა</option>
+          </select>
+        </label>
+        <label className="space-y-1 text-xs text-muted-foreground">
+          <span>დალაგება</span>
+          <select aria-label="დალაგება შეკვეთების რაოდენობით" data-testid="store-order-sort" className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground" value={orderSort} onChange={(event) => setOrderSort(event.target.value)}>
+            <option value="none">სტანდარტული თანმიმდევრობა</option>
+            <option value="desc">შეკვეთები: კლებადობით</option>
+            <option value="asc">შეკვეთები: ზრდადობით</option>
+          </select>
+        </label>
+        <label className="space-y-1 text-xs text-muted-foreground">
+          <span>ფასები</span>
+          <select aria-label="ფილტრი ფასების ტიპით" data-testid="store-pricing-filter" className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground" value={pricingFilter} onChange={(event) => setPricingFilter(event.target.value)}>
+            <option value="all">ყველა ფასი</option>
+            <option value="individual">ინდივიდუალური ფასები</option>
+            <option value="standard">სტანდარტული ფასები</option>
+          </select>
+        </label>
+      </div>}
+
       {detailStore ? <SupplierStoreManagement
         connection={detailStore}
         refreshToken={detailRefresh}
@@ -134,11 +195,11 @@ export default function SupplierStores() {
         onManagePricing={() => { setApprovalMode(false); setPricingStore(detailStore); }}
         onChanged={load}
       /> : loading ? <p className="py-10 text-center text-sm text-muted-foreground">იტვირთება...</p>
-        : rows.length === 0 ? <p className="rounded-xl border border-dashed border-border py-16 text-center text-sm text-muted-foreground">
-          {tab === "PENDING" ? "ახალი მოთხოვნები არ არის" : "აქტიური მაღაზიები არ არის"}
+        : visibleRows.length === 0 ? <p className="rounded-xl border border-dashed border-border py-16 text-center text-sm text-muted-foreground">
+          {rows.length === 0 ? (tab === "PENDING" ? "ახალი მოთხოვნები არ არის" : "აქტიური მაღაზიები არ არის") : "არჩეულ ფილტრებს ობიექტი არ შეესაბამება"}
         </p> : (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {rows.map((c) => (
+            {visibleRows.map((c) => (
               <div key={c.store_id} className="flex flex-col justify-between rounded-xl border border-border bg-card p-4" data-testid={`store-card-${c.store_id}`}>
                 <div className="flex items-start gap-3">
                   <Store className="mt-0.5 h-5 w-5 text-primary" />
@@ -151,6 +212,23 @@ export default function SupplierStores() {
                       <p className="break-words"><span className="font-medium">მისამართი:</span> {c.store?.address || "—"}</p>
                     </div>
                     {tab === "APPROVED" && <div className="mt-1 flex flex-wrap items-center gap-2"><Badge className={c.order_blocked ? "border-rose-500/30 bg-rose-500/10 text-rose-500" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"}>{c.order_blocked ? "გაყინული" : "აქტიური"}</Badge><span className="font-mono text-[11px] text-muted-foreground">ფასდაკლება: {Number(c.discount_percent || 0)}%</span></div>}
+                    {tab === "APPROVED" && <>
+                      <div className="mt-3 grid grid-cols-2 gap-2">
+                        <div className="rounded-md border border-border bg-background/50 px-2.5 py-2">
+                          <p className="text-[11px] text-muted-foreground">შეკვეთების რაოდენობა</p>
+                          <p className="mt-1 font-mono text-base font-semibold text-foreground">{Number(c.order_count || 0)}</p>
+                        </div>
+                        <div className={cn("rounded-md border px-2.5 py-2", Number(c.outstanding_balance || 0) > 0 ? "border-rose-500/30 bg-rose-500/10" : "border-emerald-500/30 bg-emerald-500/10")} data-testid={`store-debt-${c.store_id}`}>
+                          <p className="text-[11px] text-muted-foreground">დავალიანება</p>
+                          <p className={cn("mt-1 font-mono text-base font-semibold", Number(c.outstanding_balance || 0) > 0 ? "text-rose-500" : "text-emerald-500")}>
+                            {Number(c.outstanding_balance || 0) > 0 ? `₾${Number(c.outstanding_balance).toFixed(2)}` : "0 ₾"}
+                          </p>
+                        </div>
+                      </div>
+                      <Badge className={cn("mt-2 w-fit", c.has_individual_prices ? "border-sky-500/30 bg-sky-500/10 text-sky-500" : "border-border bg-secondary/60 text-muted-foreground")}>
+                        {c.has_individual_prices ? "ინდივიდუალური ფასები" : "სტანდარტული ფასები"}
+                      </Badge>
+                    </>}
                   </div>
                 </div>
                 <div className="mt-4 flex flex-wrap gap-2">

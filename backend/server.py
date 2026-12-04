@@ -3942,7 +3942,45 @@ async def list_partner_stores(status: Optional[str] = None, user: dict = Depends
              "address": 1, "identification_number": 1},
         ).to_list(2000)
     }
-    return [{**c, "store": stores.get(c["store_id"], {})} for c in connections]
+    approved_store_ids = list({
+        c["store_id"] for c in connections if c.get("status") == "APPROVED"
+    })
+    statistics = {store_id: {"order_count": 0, "outstanding_balance": moneylib.ZERO}
+                  for store_id in approved_store_ids}
+    custom_price_store_ids = set()
+    if approved_store_ids:
+        orders = await db.orders.find(
+            {"supplier_id": distributor_id, "retailer_id": {"$in": approved_store_ids},
+             "external_order": {"$ne": True}},
+            {"_id": 0, "retailer_id": 1, "status": 1, "total": 1, "amount_paid": 1,
+             "paid_at_checkout": 1, "payment_status": 1, "payment_method": 1},
+        ).to_list(100000)
+        for order in orders:
+            store_stats = statistics.get(order.get("retailer_id"))
+            if not store_stats:
+                continue
+            store_stats["order_count"] += 1
+            if order.get("status") != "Delivered":
+                continue
+            if order.get("payment_method") in {"tbc", "bog"} and order.get("payment_status") != "Succeeded":
+                continue
+            store_stats["outstanding_balance"] += moneylib.q(order_payment_totals(order)[1])
+
+        custom_prices = await db.custom_prices.find(
+            {"distributor_id": distributor_id, "store_id": {"$in": approved_store_ids}},
+            {"_id": 0, "store_id": 1},
+        ).to_list(50000)
+        custom_price_store_ids = {row["store_id"] for row in custom_prices if row.get("store_id")}
+
+    return [{
+        **c,
+        "store": stores.get(c["store_id"], {}),
+        "order_count": statistics.get(c["store_id"], {}).get("order_count", 0),
+        "outstanding_balance": moneylib.as_json(
+            statistics.get(c["store_id"], {}).get("outstanding_balance", moneylib.ZERO)
+        ),
+        "has_individual_prices": bool(c.get("discount_percent")) or c["store_id"] in custom_price_store_ids,
+    } for c in connections]
 
 
 @api.get("/connections/mine")

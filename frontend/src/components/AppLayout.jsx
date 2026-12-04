@@ -28,46 +28,46 @@ const AddressSelector = lazy(() => import("@/components/AddressSelector"));
 
 const NAV = {
   retailer: [
-    { to: "/catalog", key: "catalog", testid: "nav-catalog", icon: Package },
-    { to: "/distributors", key: "myDistributors", testid: "nav-my-distributors", icon: Users },
-    { to: "/price-requests", key: "priceNegotiations", testid: "nav-store-negotiations", icon: Tags },
-    { to: "/cart", key: "cart", testid: "nav-cart", icon: ShoppingCart },
-    { to: "/orders", key: "myOrders", testid: "nav-my-orders", icon: ClipboardList },
-    { to: "/completed-orders", label: "დასრულებული შეკვეთები", testid: "nav-completed-orders", icon: ClipboardList },
-    { to: "/purchase-analytics", label: "შესყიდვების ანალიტიკა", testid: "nav-purchase-analytics", icon: BarChart3 },
-    { to: "/purchase-invoices", label: "ინვოისები", testid: "nav-purchase-invoices", icon: FileText },
-    { to: "/returns", key: "returns", testid: "nav-retailer-returns", icon: RotateCcw },
-    { to: "/finances", key: "finance", testid: "nav-store-finance", icon: Wallet },
-    { to: "/branches", key: "branches", testid: "nav-store-branches", icon: Store },
-    { to: "/employees", key: "staff", testid: "nav-store-staff", icon: Users },
-    { to: "/chat", key: "messages", testid: "nav-messages", icon: MessageSquare },
-    { to: "/profile", key: "profile", testid: "nav-profile", icon: Settings },
-    { to: "/support", label: "მხარდაჭერა", testid: "nav-support", icon: LifeBuoy },
-    { to: "/analytics", key: "analytics", testid: "nav-store-analytics", icon: ChartNoAxesCombined, retailOnly: true },
-    { to: "/profit-calculator", key: "pricing", testid: "nav-store-pricing", icon: Tags, retailOnly: true },
-    { to: "/pos", key: "integrations", testid: "nav-store-integrations", icon: Cable, retailOnly: true },
+    { to: "/catalog", group: "retailProcurement", key: "catalog", testid: "nav-catalog", icon: Package },
+    { to: "/distributors", group: "retailProcurement", key: "myDistributors", testid: "nav-my-distributors", icon: Users },
+    { to: "/price-requests", group: "retailProcurement", key: "priceNegotiations", testid: "nav-store-negotiations", icon: Tags },
+    { to: "/cart", group: "retailProcurement", key: "cart", testid: "nav-cart", icon: ShoppingCart },
+    { to: "/orders", group: "retailProcurement", key: "myOrders", testid: "nav-my-orders", icon: ClipboardList },
+    { to: "/completed-orders", group: "retailProcurement", label: "დასრულებული შეკვეთები", testid: "nav-completed-orders", icon: ClipboardList },
+    { to: "/returns", group: "retailProcurement", key: "returns", testid: "nav-retailer-returns", icon: RotateCcw },
+    { to: "/purchase-analytics", group: "retailFinance", label: "შესყიდვების ანალიტიკა", testid: "nav-purchase-analytics", icon: BarChart3 },
+    { to: "/purchase-invoices", group: "retailFinance", label: "ინვოისები", testid: "nav-purchase-invoices", icon: FileText },
+    { to: "/finances", group: "retailFinance", key: "finance", testid: "nav-store-finance", icon: Wallet },
+    { to: "/analytics", group: "retailFinance", key: "analytics", testid: "nav-store-analytics", icon: ChartNoAxesCombined, retailOnly: true },
+    { to: "/branches", group: "retailBusiness", key: "branches", testid: "nav-store-branches", icon: Store },
+    { to: "/employees", group: "retailBusiness", key: "staff", testid: "nav-store-staff", icon: Users },
+    { to: "/profit-calculator", group: "retailBusiness", key: "pricing", testid: "nav-store-pricing", icon: Tags, retailOnly: true },
+    { to: "/pos", group: "retailBusiness", key: "integrations", testid: "nav-store-integrations", icon: Cable, retailOnly: true },
+    { to: "/chat", group: "sharedCommunication", key: "messages", testid: "nav-messages", icon: MessageSquare },
+    { to: "/support", group: "sharedCommunication", label: "მხარდაჭერა", testid: "nav-support", icon: LifeBuoy },
+    { to: "/profile", group: "sharedCommunication", key: "profile", testid: "nav-profile", icon: Settings },
   ],
   supplier: [
-    { to: "/supplier", key: "dashboard", testid: "nav-dashboard", icon: LayoutDashboard },
-    { to: "/supplier/inventory", key: "inventory", testid: "nav-inventory", icon: Boxes },
-    { to: "/supplier/orders", key: "orders", testid: "nav-orders", icon: ClipboardList },
-    { to: "/distributor/completed-orders", label: "დასრულებული შეკვეთები", testid: "nav-completed-orders", icon: CheckCheck },
-    { to: "/distributor/analytics", label: "ანალიტიკა", testid: "nav-distributor-analytics", icon: ChartNoAxesCombined },
-    { to: "/distributor/invoices-finance", label: "ინვოისები და ფინანსები", testid: "nav-invoices-finance", icon: Landmark },
-    { to: "/supplier/returns", key: "returns", testid: "nav-supplier-returns", icon: RotateCcw },
-    { to: "/distributor/stores", key: "myStores", testid: "nav-my-stores", icon: Store },
-    { to: "/distributor/promotions", label: "აქციები", testid: "nav-promotions", icon: Megaphone },
-    { to: "/supplier/store-discovery", key: "storeDiscovery", testid: "nav-store-discovery", icon: Globe },
-    { to: "/supplier/price-negotiations", key: "priceNegotiations", testid: "nav-supplier-negotiations", icon: Tags },
-    { to: "/supplier/routes", key: "routes", testid: "nav-routes", icon: Route },
-    { to: "/supplier/drivers", key: "drivers", testid: "nav-drivers", icon: Truck },
-    { to: "/supplier/invoices", key: "invoices", testid: "nav-invoices", icon: FileText },
-    { to: "/supplier/finance", key: "finance", testid: "nav-supplier-finance", icon: Wallet },
-    { to: "/supplier/warehouses", key: "supplierWarehouses", testid: "nav-supplier-warehouses", icon: Store },
-    { to: "/supplier/staff", key: "supplierStaff", testid: "nav-supplier-staff", icon: Users },
-    { to: "/messages", key: "messages", testid: "nav-messages", icon: MessageSquare },
-    { to: "/profile", key: "profile", testid: "nav-profile", icon: Settings },
-    { to: "/support", label: "მხარდაჭერა", testid: "nav-support", icon: LifeBuoy },
+    { to: "/supplier", group: "supplierOperations", key: "dashboard", testid: "nav-dashboard", icon: LayoutDashboard },
+    { to: "/supplier/inventory", group: "supplierOperations", key: "inventory", testid: "nav-inventory", icon: Boxes },
+    { to: "/supplier/orders", group: "supplierOperations", key: "orders", testid: "nav-orders", icon: ClipboardList },
+    { to: "/distributor/completed-orders", group: "supplierOperations", label: "დასრულებული შეკვეთები", testid: "nav-completed-orders", icon: CheckCheck },
+    { to: "/distributor/analytics", group: "supplierOperations", label: "ანალიტიკა", testid: "nav-distributor-analytics", icon: ChartNoAxesCombined },
+    { to: "/supplier/returns", group: "supplierOperations", key: "returns", testid: "nav-supplier-returns", icon: RotateCcw },
+    { to: "/distributor/stores", group: "supplierStores", key: "myStores", testid: "nav-my-stores", icon: Store },
+    { to: "/supplier/store-discovery", group: "supplierStores", key: "storeDiscovery", testid: "nav-store-discovery", icon: Globe },
+    { to: "/distributor/promotions", group: "supplierStores", label: "აქციები", testid: "nav-promotions", icon: Megaphone },
+    { to: "/supplier/price-negotiations", group: "supplierStores", key: "priceNegotiations", testid: "nav-supplier-negotiations", icon: Tags },
+    { to: "/supplier/routes", group: "supplierDelivery", key: "routes", testid: "nav-routes", icon: Route },
+    { to: "/supplier/drivers", group: "supplierDelivery", key: "drivers", testid: "nav-drivers", icon: Truck },
+    { to: "/distributor/invoices-finance", group: "supplierFinance", label: "ინვოისები და ფინანსები", testid: "nav-invoices-finance", icon: Landmark },
+    { to: "/supplier/invoices", group: "supplierFinance", key: "invoices", testid: "nav-invoices", icon: FileText },
+    { to: "/supplier/finance", group: "supplierFinance", key: "finance", testid: "nav-supplier-finance", icon: Wallet },
+    { to: "/supplier/warehouses", group: "supplierManagement", key: "supplierWarehouses", testid: "nav-supplier-warehouses", icon: Store },
+    { to: "/supplier/staff", group: "supplierManagement", key: "supplierStaff", testid: "nav-supplier-staff", icon: Users },
+    { to: "/messages", group: "sharedCommunication", key: "messages", testid: "nav-messages", icon: MessageSquare },
+    { to: "/support", group: "sharedCommunication", label: "მხარდაჭერა", testid: "nav-support", icon: LifeBuoy },
+    { to: "/profile", group: "sharedCommunication", key: "profile", testid: "nav-profile", icon: Settings },
   ],
   admin: [
     { to: "/admin", key: "overview", testid: "nav-overview", icon: BarChart3 },
@@ -431,26 +431,32 @@ export function AppLayout({ children }) {
 
   const SideNav = () => (
     <nav className="flex flex-col gap-1 p-3">
-      {nav.map((item) => {
+      {nav.map((item, index) => {
         const active = location.pathname === item.to;
         const Icon = item.icon;
         return (
-          <Link
-            key={item.to}
-            to={item.to}
-            onClick={() => setMobileOpen(false)}
-            data-testid={item.testid}
-            className={cn(
-              "flex items-center gap-3 rounded-xl border border-transparent px-3 py-2 text-sm font-medium transition-all duration-200",
-              active ? "border-primary/20 bg-primary/10 text-primary" : "text-muted-foreground hover:bg-secondary/80 hover:text-foreground"
-            )}
-          >
-            <Icon className="h-4.5 w-4.5" style={{ width: 18, height: 18 }} />
-            <span>{item.label || t(`nav.${item.key}`)}</span>
-            {item.to === "/cart" && count > 0 && (
-              <span className="ml-auto rounded-full bg-processing/15 px-2 py-0.5 text-xs font-bold text-processing">{count}</span>
-            )}
-          </Link>
+          <div key={item.to} className="contents">
+            {item.group && (index === 0 || nav[index - 1]?.group !== item.group) ? (
+              <p className={cn("px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground", index === 0 ? "pt-1" : "pt-4")}>
+                {t(`nav.group.${item.group}`)}
+              </p>
+            ) : null}
+            <Link
+              to={item.to}
+              onClick={() => setMobileOpen(false)}
+              data-testid={item.testid}
+              className={cn(
+                "flex items-center gap-3 rounded-xl border border-transparent px-3 py-2 text-sm font-medium transition-all duration-200",
+                active ? "border-primary/20 bg-primary/10 text-primary" : "text-muted-foreground hover:bg-secondary/80 hover:text-foreground"
+              )}
+            >
+              <Icon className="h-4.5 w-4.5" style={{ width: 18, height: 18 }} />
+              <span>{item.label || t(`nav.${item.key}`)}</span>
+              {item.to === "/cart" && count > 0 && (
+                <span className="ml-auto rounded-full bg-processing/15 px-2 py-0.5 text-xs font-bold text-processing">{count}</span>
+              )}
+            </Link>
+          </div>
         );
       })}
     </nav>
