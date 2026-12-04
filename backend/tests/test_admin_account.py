@@ -40,8 +40,10 @@ class Users:
 
 class FakeDB:
     def __init__(self, rows=None):
+        mongo = AsyncMongoMockClient()
         self.users = Users(rows)
-        self.login_throttle = AsyncMongoMockClient().admin_account_test.login_throttle
+        self.login_throttle = mongo.admin_account_test.login_throttle
+        self.email_otps = mongo.admin_account_test.email_otps
 
 
 @pytest.fixture(autouse=True)
@@ -72,7 +74,7 @@ def test_admin_created_and_can_log_in(monkeypatch):
 def test_admin_can_delete_user_but_not_self(monkeypatch):
     db = FakeDB([
         {"id": "admin-1", "email": EMAIL, "role": "admin", "status": "active",
-         "password_hash": server.hash_password(PASSWORD)},
+         "email_verified": True, "password_hash": server.hash_password(PASSWORD)},
         {"id": "retailer-1", "email": "retailer@example.com", "role": "retailer"},
     ])
     response = login(monkeypatch, db)

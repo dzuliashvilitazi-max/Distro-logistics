@@ -74,6 +74,15 @@ def test_production_config_requires_tls_secrets_and_cidrs():
         security.validate_production_environment(env)
 
 
+def test_development_cors_includes_loopback_frontends():
+    origins = security.parse_cors_origins({
+        "APP_ENV": "development",
+        "CORS_ORIGINS": "https://distrologistics.ge",
+    })
+    assert "http://127.0.0.1:3001" in origins
+    assert "http://localhost:3001" in origins
+
+
 def test_missing_app_env_fails_closed():
     with pytest.raises(RuntimeError, match="APP_ENV must be explicitly"):
         security.validate_production_environment({})
@@ -83,7 +92,10 @@ def test_missing_app_env_fails_closed():
 
 
 def test_production_cors_requires_explicit_https_origins():
-    assert security.parse_cors_origins({"APP_ENV": "development"}) == ["*"]
+    assert security.parse_cors_origins({"APP_ENV": "development"}) == [
+        "http://localhost:3000", "http://localhost:3001",
+        "http://127.0.0.1:3000", "http://127.0.0.1:3001",
+    ]
     assert security.parse_cors_origins({"APP_ENV": "production", "CORS_ORIGINS": "https://app.example"}) == [
         "https://app.example",
     ]

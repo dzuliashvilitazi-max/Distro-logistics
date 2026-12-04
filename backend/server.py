@@ -42,6 +42,7 @@ from seed import ensure_admin_account, purge_demo_accounts
 from delivery_routes import sequence_stops
 
 import io
+import inspect
 import pandas as pd
 from fastapi import File, UploadFile, Query
 import secrets
@@ -93,7 +94,15 @@ connection_audit_logs = safeguards.AppendOnlyCollection(lambda: _audit_collectio
 JWT_SECRET = os.environ['JWT_SECRET']
 JWT_ALGORITHM = "HS256"
 
-app = FastAPI()
+# FastAPI native telemetry is optional. Disable it to avoid an incompatible
+# OpenTelemetry get_logger call signature crashing requests on auth and other routes.
+_fastapi_init_params = inspect.signature(FastAPI.__init__).parameters
+app = FastAPI(telemetry={
+    "tracing": False,
+    "metrics": False,
+    "logs": False,
+    "operation_spans": False,
+}) if "telemetry" in _fastapi_init_params else FastAPI()
 api = APIRouter()
 security = HTTPBearer(auto_error=False)
 

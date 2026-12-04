@@ -363,4 +363,4 @@ def parse_cors_origins(env: Optional[dict] = None) -> list[str]:
             if parsed.scheme != "https" or not parsed.netloc or parsed.path or parsed.query or parsed.fragment:
                 raise RuntimeError("Production CORS_ORIGINS entries must be HTTPS origins without paths or wildcards.")
         return origins
-    return origins or ["*"]
+    return list(dict.fromkeys([*origins, "http://localhost:3000", "http://localhost:3001", "http://127.0.0.1:3000", "http://127.0.0.1:3001"]))
