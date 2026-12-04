@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, requestErrorMessage } from "@/lib/api";
 import { LogoAvatar } from "@/components/BusinessLogo";
 import ProductImage from "@/components/ProductImage";
+import DistributorCategoryBadges from "@/components/DistributorCategoryBadges";
 import StoreOfferPrice from "@/components/StoreOfferPrice";
 import { useCart } from "@/context/CartContext";
 import { OrderDialog } from "@/pages/retailer/Catalog";
@@ -13,8 +14,10 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { ArrowLeft, Check, Package, X } from "lucide-react";
 import { toast } from "sonner";
+import { useI18n } from "@/context/I18nContext";
 
 export default function StoreDistributors() {
+  const { t } = useI18n();
   const { addItem } = useCart();
   const [distributors, setDistributors] = useState([]);
   const [incomingInvitations, setIncomingInvitations] = useState([]);
@@ -160,6 +163,16 @@ export default function StoreDistributors() {
                   {Number(c.discount_percent) > 0 && <Badge variant="secondary">-{Number(c.discount_percent)}%</Badge>}
                 </span>
               </button>
+              {(c.distributor?.categories?.length > 0 || c.distributor?.product_count != null || String(c.distributor?.description || "").trim()) && <div className="space-y-2 border-t border-border px-4 py-3">
+                {c.distributor?.categories?.length > 0 && <div>
+                  <p className="text-[11px] font-medium text-muted-foreground">{t("distributor.productCategories")}</p>
+                  <DistributorCategoryBadges categories={c.distributor.categories} />
+                </div>}
+                {c.distributor?.product_count != null && <p className="text-xs font-medium text-foreground">
+                  {Number(c.distributor.product_count)} {t("catalog.productsCount")}
+                </p>}
+                {String(c.distributor?.description || "").trim() && <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">{String(c.distributor.description).trim()}</p>}
+              </div>}
               <div className="border-t border-border p-2">
                 <Button size="sm" variant="ghost" className="w-full text-rose-500" onClick={() => setDisconnecting(c)} data-testid={`disconnect-${c.distributor_id}`}>🗑️ კავშირის გაუქმება</Button>
               </div>
@@ -188,26 +201,30 @@ export default function StoreDistributors() {
         </div>
         {loadingProducts ? <p className="py-10 text-center text-sm text-muted-foreground">იტვირთება...</p>
           : visible.length === 0 ? <div className="flex flex-col items-center rounded-xl border border-dashed border-border py-16 text-center"><Package className="h-10 w-10 text-muted-foreground" /><p className="mt-3 text-sm text-muted-foreground">პროდუქტები არ მოიძებნა</p></div>
-          : <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          : <div className="grid auto-rows-fr grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {visible.map((p) => (
-              <div key={p.id} data-testid={`exclusive-product-${p.id}`} className="flex flex-col overflow-hidden rounded-xl border border-border bg-card">
-                <div className="aspect-[4/3] bg-secondary">
-                  <ProductImage image={p.image} name={p.name} category={p.category} alt={p.name} className="h-full w-full object-cover" />
+              <div key={p.id} data-testid={`exclusive-product-${p.id}`} className="flex h-full flex-col overflow-hidden rounded-xl border border-border bg-card">
+                <div className="flex aspect-[4/3] items-center justify-center bg-secondary p-4">
+                  <ProductImage image={p.image} name={p.name} category={p.category} alt={p.name} className="h-full w-full object-contain" />
                 </div>
                 <div className="flex flex-1 flex-col p-4">
                   <h3 className="line-clamp-2 text-sm font-semibold">{p.name}</h3>
-                  <div className="mt-3">
+                  {String(p.description || "").trim() && <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">{String(p.description).trim()}</p>}
+                  {(p.sku || p.barcode) && <p className="mt-1 break-words font-mono text-[10px] text-muted-foreground">
+                    {p.sku && <span>{t("catalog.sku")}: {p.sku}</span>}{p.sku && p.barcode && <span> · </span>}{p.barcode && <span>{t("catalog.barcode")}: {p.barcode}</span>}
+                  </p>}
+                  <div className="mt-auto pt-3">
                     {p.active_offer && p.active_offer_applied !== false
-                        ? <StoreOfferPrice product={p} compact /> : <>
-                          <p className="text-xl font-extrabold">₾{Number(p.price_per_unit).toFixed(2)}</p>
-                          {p.base_price != null && Number(p.base_price) !== Number(p.price_per_unit) &&
-                            <p className="font-mono text-[11px] text-muted-foreground line-through">₾{Number(p.base_price).toFixed(2)}</p>}
-                        </>}
-                    <p className="font-mono text-[11px] text-muted-foreground">MOQ {p.moq}</p>
+                      ? <StoreOfferPrice product={p} compact /> : <>
+                        <p className="text-xl font-extrabold">₾{Number(p.price_per_unit).toFixed(2)}</p>
+                        {p.base_price != null && Number(p.base_price) !== Number(p.price_per_unit) &&
+                          <p className="font-mono text-[11px] text-muted-foreground line-through">₾{Number(p.base_price).toFixed(2)}</p>}
+                      </>}
+                    <p className="font-mono text-[11px] text-muted-foreground">{t("catalog.moq")} {p.moq}{p.unit ? ` ${p.unit}` : ""}</p>
+                    <Button className="mt-4 w-full" disabled={p.stock <= 0 || p.isLocked} onClick={() => setOrderProduct(p)} data-testid={`exclusive-order-${p.id}`}>
+                      🛒 კალათაში დამატება / შეკვეთა
+                    </Button>
                   </div>
-                  <Button className="mt-4 w-full" disabled={p.stock <= 0 || p.isLocked} onClick={() => setOrderProduct(p)} data-testid={`exclusive-order-${p.id}`}>
-                    🛒 კალათაში დამატება / შეკვეთა
-                  </Button>
                 </div>
               </div>
             ))}

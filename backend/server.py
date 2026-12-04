@@ -3987,13 +3987,40 @@ async def list_partner_stores(status: Optional[str] = None, user: dict = Depends
 async def list_my_connections(user: dict = Depends(require_role("retailer"))):
     store_id = store_owner_id(user)
     connections = await db.store_distributor_connections.find({"store_id": store_id}, {"_id": 0}).to_list(2000)
+    distributor_ids = list({connection["distributor_id"] for connection in connections if connection.get("distributor_id")})
     distributors = {
         d["id"]: d for d in await db.users.find(
-            {"id": {"$in": [c["distributor_id"] for c in connections]}},
+            {"id": {"$in": distributor_ids}},
             {"_id": 0, "id": 1, "name": 1, "business_name": 1, "city": 1, "logo_url": 1,
-             "business_sectors": 1, "servedSectors": 1},
+             "business_sectors": 1, "servedSectors": 1, "description": 1},
         ).to_list(2000)
     }
+    catalog = {distributor_id: {"product_count": 0, "categories": set()} for distributor_id in distributor_ids}
+    products_collection = getattr(db, "products", None)
+    if distributor_ids and products_collection is not None:
+        products = await products_collection.find(
+            {"supplier_id": {"$in": distributor_ids}},
+            {"_id": 0, "supplier_id": 1, "category": 1},
+        ).to_list(50000)
+        for product in products:
+            supplier_id = product.get("supplier_id")
+            if supplier_id not in catalog:
+                continue
+            catalog[supplier_id]["product_count"] += 1
+            category = product.get("category")
+            if isinstance(category, dict):
+                category = category.get("name") or category.get("id")
+            if isinstance(category, str) and category.strip():
+                catalog[supplier_id]["categories"].add(category.strip())
+
+    declared_categories = {}
+    if distributor_ids and getattr(db, "categories", None) is not None:
+        declared_categories = await _declared_category_names(distributor_ids)
+    for distributor_id, distributor in distributors.items():
+        distributor_catalog = catalog.get(distributor_id, {"product_count": 0, "categories": set()})
+        distributor_catalog["categories"].update(declared_categories.get(distributor_id, set()))
+        distributor["categories"] = sorted(distributor_catalog["categories"], key=str.casefold)
+        distributor["product_count"] = distributor_catalog["product_count"]
     return [{**c, "distributor": distributors.get(c["distributor_id"], {})} for c in connections]
 
 

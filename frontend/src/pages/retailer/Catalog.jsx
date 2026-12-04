@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, tierPrice } from "@/lib/api";
 import { LogoAvatar } from "@/components/BusinessLogo";
 import ProductImage from "@/components/ProductImage";
+import DistributorCategoryBadges from "@/components/DistributorCategoryBadges";
 import { useCart } from "@/context/CartContext";
 import { useSearchParams } from "react-router-dom";
 import { useI18n } from "@/context/I18nContext";
@@ -310,6 +311,7 @@ export default function Catalog() {
               <span className="flex items-center gap-2.5"><LogoAvatar logo={distributor.logo_url} name={distributor.business_name} className="h-9 w-9 shrink-0 text-sm" /><span className="font-semibold">{distributor.business_name}</span></span>
               <span className="mt-2 text-xs text-muted-foreground">{distributor.cities?.some((value) => ["all", "ყველა"].includes(value.toLowerCase())) ? t("catalog.allCities") : distributor.cities?.join(", ") || distributor.city}</span>
               <span className="mt-2 font-mono text-[11px] text-muted-foreground">{distributor.product_count} {t("catalog.productsCount")}</span>
+              <DistributorCategoryBadges categories={distributor.categories} />
             </button>
           ))}
         </div> : <p className="py-5 text-sm text-muted-foreground">{t("catalog.noDistributors")}</p>}
@@ -326,6 +328,7 @@ export default function Catalog() {
                 <span className="flex items-center gap-2.5"><LogoAvatar logo={distributor.logo_url} name={distributor.business_name} className="h-9 w-9 shrink-0 text-sm" /><span className="font-semibold">{distributor.business_name}</span></span>
                 <span className="mt-2 text-xs text-muted-foreground">{servesEverywhere ? t("catalog.allCities") : distributor.cities?.join(", ") || distributor.city}</span>
                 <span className="mt-2 font-mono text-[11px] text-muted-foreground">{distributor.product_count} {t("catalog.productsCount")}</span>
+                <DistributorCategoryBadges categories={distributor.categories} />
               </button>;
             })}
           </div> : <p className="py-10 text-center text-sm text-muted-foreground">{t("catalog.noDistributors")}</p>}
@@ -352,9 +355,12 @@ export default function Catalog() {
               <p className="mt-3 text-sm text-muted-foreground">{t("catalog.noMatch")}</p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div className="grid auto-rows-fr grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {filteredProducts.map((p) => {
                 const storeConnection = connectionAccess[p.supplier_id];
+                const description = String(p.description || "").trim();
+                const sku = String(p.sku || "").trim();
+                const barcode = String(p.barcode || "").trim();
                 const orderBlocked = Boolean(p.order_blocked || storeConnection?.order_blocked);
                 const blockReason = p.order_block_reason || storeConnection?.order_blocked_reason;
                 const blockDebt = p.order_blocked_debt_amount ?? storeConnection?.order_blocked_debt_amount;
@@ -363,8 +369,8 @@ export default function Catalog() {
                 const isPending = pendingIds.includes(p.supplier_id);
                 return (
                   <div key={p.id} data-testid={`product-card-${p.id}`} className="group flex h-full min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-border bg-card transition-all duration-200 hover:border-primary/40 hover:shadow-lg">
-                    <div className="relative aspect-[4/3] overflow-hidden bg-secondary">
-                      <ProductImage image={p.image} name={p.name} category={p.category} alt={p.name} className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105" />
+                    <div className="relative flex aspect-[4/3] items-center justify-center overflow-hidden bg-secondary p-4">
+                      <ProductImage image={p.image} name={p.name} category={p.category} alt={p.name} className="h-full w-full object-contain transition-transform duration-300 group-hover:scale-105" />
                       <Badge className="absolute left-3 top-3 bg-background/90 text-foreground backdrop-blur">{t(categoryKey(p.category))}</Badge>
                       {p.is_promo && !storeOfferActive && <Badge className="absolute bottom-3 left-3 bg-rose-600 text-white" data-testid={`promo-badge-${p.id}`}>აქციაშია</Badge>}
                       {p.stock <= 0 ? <Badge className="absolute right-3 top-3 bg-rose-500 text-white">{t("catalog.outOfStock")}</Badge>
@@ -373,32 +379,38 @@ export default function Catalog() {
                     <div className="flex flex-1 flex-col p-4">
                       <p className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground"><LogoAvatar logo={p.supplier_logo} name={p.supplier_name} className="h-5 w-5 shrink-0 text-[10px]" />{p.supplier_name}</p>
                       <h3 className="mt-1 line-clamp-2 text-sm font-semibold leading-snug">{p.name}</h3>
-                      <div className="mt-3 flex flex-wrap items-end justify-between gap-2">
-                        <div className="min-w-0">
-                          {storeOfferActive ? <StoreOfferPrice product={p} /> : p.is_promo && p.active_promotion ? (
-                            <>
-                              <p className="flex flex-wrap items-baseline gap-x-2">
-                                <span className="text-sm text-muted-foreground line-through" data-testid={`promo-old-price-${p.id}`}>₾{Number(p.base_price).toFixed(2)}</span>
-                                <span className="text-xl font-extrabold text-rose-600" data-testid={`promo-new-price-${p.id}`}>₾{Number(p.price_per_unit).toFixed(2)}</span>
-                              </p>
-                              <PromoCountdown endsAt={p.active_promotion.ends_at} />
-                            </>
-                          ) : <p className="text-xl font-extrabold">₾{Number(p.price_per_unit).toFixed(2)}</p>}
-                          <p className="font-mono text-[11px] text-muted-foreground">{t("catalog.moq")} {p.moq}</p>
+                      {description && <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">{description}</p>}
+                      {(sku || barcode) && <p className="mt-1 break-words font-mono text-[10px] text-muted-foreground">
+                        {sku && <span>{t("catalog.sku")}: {sku}</span>}{sku && barcode && <span> · </span>}{barcode && <span>{t("catalog.barcode")}: {barcode}</span>}
+                      </p>}
+                      <div className="mt-auto pt-3">
+                        <div className="flex flex-wrap items-end justify-between gap-2">
+                          <div className="min-w-0">
+                            {storeOfferActive ? <StoreOfferPrice product={p} /> : p.is_promo && p.active_promotion ? (
+                              <>
+                                <p className="flex flex-wrap items-baseline gap-x-2">
+                                  <span className="text-sm text-muted-foreground line-through" data-testid={`promo-old-price-${p.id}`}>₾{Number(p.base_price).toFixed(2)}</span>
+                                  <span className="text-xl font-extrabold text-rose-600" data-testid={`promo-new-price-${p.id}`}>₾{Number(p.price_per_unit).toFixed(2)}</span>
+                                </p>
+                                <PromoCountdown endsAt={p.active_promotion.ends_at} />
+                              </>
+                            ) : <p className="text-xl font-extrabold">₾{Number(p.price_per_unit).toFixed(2)}</p>}
+                            <p className="font-mono text-[11px] text-muted-foreground">{t("catalog.moq")} {p.moq}{p.unit ? ` ${p.unit}` : ""}</p>
+                          </div>
+                          <span className="relative z-10 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-primary/10 px-2 py-1 font-mono text-[10px] font-semibold text-primary"><Layers className="h-3 w-3" />{p.tier_pricing?.length || 1} {t("catalog.tiers")}</span>
                         </div>
-                        <span className="relative z-10 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-primary/10 px-2 py-1 font-mono text-[10px] font-semibold text-primary"><Layers className="h-3 w-3" />{p.tier_pricing?.length || 1} {t("catalog.tiers")}</span>
-                      </div>
-                      <div className="mt-auto flex flex-col gap-2 pt-4">
-                        <Button className="w-full" disabled={!canOrder || p.stock <= 0} onClick={() => setSelected(p)} data-testid={`order-product-${p.id}`}>
-                          {orderBlocked ? "შეკვეთა შეზღუდულია" : canOrder ? t("catalog.addToCart") : isPending ? t("catalog.connectionPending") : t("catalog.requestConnection")}
-                        </Button>
-                        {orderBlocked ? <p className="text-center text-[11px] text-rose-500">{blockReason || "მაღაზიის შეკვეთები გაყინულია"}{Number(blockDebt || 0) > 0 ? ` · ₾${Number(blockDebt).toFixed(2)}` : ""}</p>
-                          : !canOrder && <p className="text-center text-[11px] text-muted-foreground">{t("catalog.connectionRequired")}</p>}
-                        {canOrder && (
-                          <Button className="h-auto w-full whitespace-normal py-2 text-center text-xs" variant="outline" onClick={() => setNegotiatingProduct(p)} data-testid={`negotiate-price-${p.id}`}>
-                            სპეციალური ფასის მოთხოვნა / შევაჭრება
+                        <div className="mt-4 flex flex-col gap-2">
+                          <Button className="w-full" disabled={!canOrder || p.stock <= 0} onClick={() => setSelected(p)} data-testid={`order-product-${p.id}`}>
+                            {orderBlocked ? "შეკვეთა შეზღუდულია" : canOrder ? t("catalog.addToCart") : isPending ? t("catalog.connectionPending") : t("catalog.requestConnection")}
                           </Button>
-                        )}
+                          {orderBlocked ? <p className="text-center text-[11px] text-rose-500">{blockReason || "მაღაზიის შეკვეთები გაყინულია"}{Number(blockDebt || 0) > 0 ? ` · ₾${Number(blockDebt).toFixed(2)}` : ""}</p>
+                            : !canOrder && <p className="text-center text-[11px] text-muted-foreground">{t("catalog.connectionRequired")}</p>}
+                          {canOrder && (
+                            <Button className="h-auto w-full whitespace-normal py-2 text-center text-xs" variant="outline" onClick={() => setNegotiatingProduct(p)} data-testid={`negotiate-price-${p.id}`}>
+                              სპეციალური ფასის მოთხოვნა / შევაჭრება
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>

@@ -87,6 +87,8 @@ def setup(monkeypatch, user, users=None):
         store_distributor_connections=Collection(),
         connection_audit_logs=Collection(),
         custom_prices=Collection(),
+        products=Collection(),
+        categories=Collection(),
     )
     monkeypatch.setattr(server, "db", database)
     monkeypatch.setattr(server, "notify", _notify)
@@ -185,5 +187,34 @@ def test_non_owner_cannot_accept_distributor_invitation(monkeypatch):
         })
         assert response.status_code == 403
         assert database.store_distributor_connections.rows[0]["status"] == "PENDING"
+    finally:
+        teardown_function()
+
+
+def test_retailer_connections_include_real_product_categories_and_count(monkeypatch):
+    supplier = {
+        **SUPPLIER,
+        "category_ids": ["category-snacks"],
+        "description": "Regional food distributor",
+    }
+    client, database = setup(monkeypatch, RETAILER, [RETAILER, supplier])
+    database.categories.rows.append({"id": "category-snacks", "name": "Snacks & Sweets"})
+    database.products.rows.extend([
+        {"id": "product-1", "supplier_id": supplier["id"], "category": "Beverages"},
+        {"id": "product-2", "supplier_id": supplier["id"], "category": "Groceries"},
+        {"id": "product-3", "supplier_id": supplier["id"], "category": "Beverages"},
+    ])
+    asyncio.run(database.store_distributor_connections.insert_one({
+        "id": "connection-1", "store_id": RETAILER["id"],
+        "distributor_id": supplier["id"], "status": "APPROVED",
+    }))
+
+    try:
+        response = client.get("/api/connections/mine")
+        assert response.status_code == 200, response.text
+        distributor = response.json()[0]["distributor"]
+        assert distributor["product_count"] == 3
+        assert distributor["categories"] == ["Beverages", "Groceries", "Snacks & Sweets"]
+        assert distributor["description"] == "Regional food distributor"
     finally:
         teardown_function()
