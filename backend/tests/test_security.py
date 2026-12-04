@@ -1,7 +1,11 @@
 import base64
 
+import sys
+from pathlib import Path
+
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import security
 
 
@@ -56,8 +60,14 @@ def test_production_config_requires_tls_secrets_and_cidrs():
         "CORS_ORIGINS": "https://app.example", "APP_BASE_URL": "https://app.example",
         "WEBHOOK_ALLOWED_IPS": "203.0.113.10/32", "BANK_WEBHOOK_SECRET": "b" * 32,
         "INVOICE_WEBHOOK_SECRET": "i" * 32,
+        "VAPID_PRIVATE_KEY": "stable-private-key", "VAPID_PUBLIC_KEY": "stable-public-key",
     }
     security.validate_production_environment(env)
+
+    del env["VAPID_PRIVATE_KEY"]
+    with pytest.raises(RuntimeError, match="VAPID_PRIVATE_KEY"):
+        security.validate_production_environment(env)
+    env["VAPID_PRIVATE_KEY"] = "stable-private-key"
 
     env["WEBHOOK_ALLOWED_IPS"] = "0.0.0.0/0"
     with pytest.raises(RuntimeError, match="unrestricted /0"):

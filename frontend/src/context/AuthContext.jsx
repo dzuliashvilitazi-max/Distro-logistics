@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import { unsubscribeFromPush } from "@/lib/push";
+import { unbindPushFromAccount } from "@/lib/push";
 import { queryClient } from "@/lib/queryClient";
 
 const AuthContext = createContext(null);
@@ -56,8 +56,8 @@ export function AuthProvider({ children }) {
     await api.post("/auth/resend-otp", { email });
   };
 
-  const logout = () => {
-    unsubscribeFromPush(localStorage.getItem("distro_token"));
+  const logout = async () => {
+    await unbindPushFromAccount(localStorage.getItem("distro_token"));
     localStorage.removeItem("distro_token");
     queryClient.clear();
     setUser(null);

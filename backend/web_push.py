@@ -1,7 +1,7 @@
 """Web Push (VAPID) delivery for in-app notifications.
 
-Keys come from VAPID_PRIVATE_KEY / VAPID_PUBLIC_KEY when configured; otherwise a key pair is generated
-once and persisted in the `push_config` collection so every worker and restart shares the same identity.
+Production keys come from the stable VAPID_PRIVATE_KEY / VAPID_PUBLIC_KEY environment pair. Development
+may persist a generated key in `push_config`; production never generates a replacement identity.
 """
 import asyncio
 import base64
@@ -93,12 +93,20 @@ async def get_vapid(db) -> tuple:
     if _vapid_cache:
         return _vapid_cache
     private = os.environ.get("VAPID_PRIVATE_KEY", "").strip()
+    configured_public_key = os.environ.get("VAPID_PUBLIC_KEY", "").strip()
+    production = os.environ.get("APP_ENV", "").strip().lower() == "production"
+    if production and (not private or not configured_public_key):
+        raise RuntimeError("Production requires the stable VAPID_PRIVATE_KEY and VAPID_PUBLIC_KEY environment pair.")
+    if bool(private) != bool(configured_public_key):
+        raise RuntimeError("VAPID_PRIVATE_KEY and VAPID_PUBLIC_KEY must be configured together.")
     if private:
         vapid = Vapid01.from_pem(private.replace("\\n", "\n").encode()) if "BEGIN" in private \
             else Vapid01.from_string(private)
     else:
         doc = await db.push_config.find_one({"id": "vapid"}, {"_id": 0})
         if not doc:
+            if production:
+                raise RuntimeError("Production VAPID configuration is missing; refusing to generate a new key.")
             fresh = Vapid01()
             fresh.generate_keys()
             await db.push_config.update_one(
@@ -109,7 +117,6 @@ async def get_vapid(db) -> tuple:
             doc = await db.push_config.find_one({"id": "vapid"}, {"_id": 0})
         vapid = Vapid01.from_pem(doc["private_pem"].encode())
     public_key = _public_key_b64(vapid)
-    configured_public_key = os.environ.get("VAPID_PUBLIC_KEY", "").strip()
     if configured_public_key and _normalize_public_key(configured_public_key) != _normalize_public_key(public_key):
         logger.error("VAPID_PUBLIC_KEY does not match the public key derived from the configured private key.")
         raise RuntimeError("VAPID_PUBLIC_KEY does not match VAPID_PRIVATE_KEY.")
@@ -203,8 +210,10 @@ def _send_one(subscription: dict, payload: str, vapid: Vapid01) -> Optional[int]
         if status in (404, 410):
             return status
         if status == 403 and re.search(r"badjwttoken|invalid.{0,20}(jwt|vapid)|(jwt|vapid).{0,20}invalid", detail, re.I):
-            logger.warning("Removing stale Web Push subscription after BadJwtToken subscription=%s", subscription_ref)
-            return status
+            logger.error(
+                "VAPID JWT rejected for subscription=%s; preserving subscription and checking stable key configuration",
+                subscription_ref,
+            )
     except Exception as exc:
         logger.error(
             "Unexpected web push error subscription=%s error=%s detail=%r",

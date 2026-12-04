@@ -1,12 +1,15 @@
 import asyncio
 import json
 import logging
+import sys
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
 from py_vapid import Vapid01
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 import web_push
 
@@ -82,12 +85,50 @@ def test_push_subscribe_stores_user_endpoint_and_keys(monkeypatch):
     }
 
     response = client.post("/api/push/subscribe", json=payload)
+    second_response = client.post("/api/push/subscribe", json={
+        **payload, "keys": {"p256dh": "updated-p256dh", "auth": "updated-auth"},
+    })
     stored = asyncio.run(database.push_subscriptions.find_one({"endpoint": endpoint}, {"_id": 0}))
+    count = asyncio.run(database.push_subscriptions.count_documents({"endpoint": endpoint}))
 
     assert response.status_code == 200
+    assert second_response.status_code == 200
     assert stored["user_id"] == "recipient-1"
     assert stored["endpoint"] == endpoint
-    assert stored["keys"] == payload["keys"]
+    assert stored["keys"] == {"p256dh": "updated-p256dh", "auth": "updated-auth"}
+    assert count == 1
+
+    asyncio.run(database.users.insert_one({"id": "recipient-2", "role": "supplier"}))
+    client.headers["Authorization"] = f"Bearer {server.create_token('recipient-2', {'role': 'supplier'})}"
+    rebound = client.post("/api/push/subscribe", json=payload)
+    stored = asyncio.run(database.push_subscriptions.find_one({"endpoint": endpoint}, {"_id": 0}))
+    count = asyncio.run(database.push_subscriptions.count_documents({"endpoint": endpoint}))
+
+    assert rebound.status_code == 200
+    assert stored["user_id"] == "recipient-2"
+    assert count == 1
+
+
+def test_push_unsubscribe_only_removes_the_current_users_binding(monkeypatch):
+    database = AsyncMongoMockClient()["web_push_unsubscribe_scope_test"]
+    endpoint = "https://push.example.test/shared-device-endpoint"
+    asyncio.run(database.users.insert_many([
+        {"id": "recipient-1", "role": "retailer"},
+        {"id": "recipient-2", "role": "supplier"},
+    ]))
+    asyncio.run(database.push_subscriptions.insert_one({
+        "user_id": "recipient-2", "endpoint": endpoint,
+        "keys": {"p256dh": "public-key", "auth": "auth-key"},
+    }))
+    monkeypatch.setattr(server, "db", database)
+    client = TestClient(server.app)
+    client.headers["Authorization"] = f"Bearer {server.create_token('recipient-1', {'role': 'retailer'})}"
+
+    response = client.post("/api/push/unsubscribe", json={"endpoint": endpoint})
+    remaining = asyncio.run(database.push_subscriptions.find_one({"endpoint": endpoint}, {"_id": 0}))
+
+    assert response.status_code == 200
+    assert remaining["user_id"] == "recipient-2"
 
 
 def test_push_subscribe_logs_sanitized_traceback_on_mongo_failure(monkeypatch, caplog):
@@ -151,7 +192,12 @@ def test_send_one_logs_webpush_exception_response_and_returns_expired_status(mon
     assert auth not in caplog.text
 
 
-def test_bad_jwt_403_removes_stale_subscription(monkeypatch, caplog):
+@pytest.mark.parametrize(("status_code", "detail", "expected_count"), [
+    (403, "BadJwtToken", 1),
+    (404, "Not Found", 0),
+    (410, "Gone", 0),
+])
+def test_push_rejections_only_remove_gone_subscriptions(monkeypatch, caplog, status_code, detail, expected_count):
     database = AsyncMongoMockClient()["web_push_bad_jwt_test"]
     endpoint = "https://push.example.test/bad-jwt-subscription"
     subscription = {"user_id": "recipient-1", "endpoint": endpoint,
@@ -164,12 +210,15 @@ def test_bad_jwt_403_removes_stale_subscription(monkeypatch, caplog):
     asyncio.run(seed())
 
     class Response:
-        status_code = 403
-        reason = "Forbidden"
-        text = "BadJwtToken"
+        pass
+
+    response = Response()
+    response.status_code = status_code
+    response.reason = "Forbidden" if status_code == 403 else "Gone"
+    response.text = detail
 
     def rejected_webpush(**_kwargs):
-        raise web_push.WebPushException("provider rejected JWT", response=Response())
+        raise web_push.WebPushException("provider rejected notification", response=response)
 
     async def fake_get_vapid(_database):
         return "test-vapid", "test-public-key"
@@ -177,16 +226,19 @@ def test_bad_jwt_403_removes_stale_subscription(monkeypatch, caplog):
     monkeypatch.setattr(web_push, "webpush", rejected_webpush)
     monkeypatch.setattr(web_push, "get_vapid", fake_get_vapid)
     monkeypatch.setenv("VAPID_SUBJECT", "mailto:push@example.test")
-    caplog.set_level(logging.WARNING, logger="distro.push")
+    caplog.set_level(logging.INFO, logger="distro.push")
 
     asyncio.run(web_push.deliver(database, {
         "id": "notification-bad-jwt", "user_id": "recipient-1", "type": "message", "text": "Hello",
     }))
 
     remaining = asyncio.run(database.push_subscriptions.count_documents({"endpoint": endpoint}))
-    assert remaining == 0
-    assert "BadJwtToken" in caplog.text
-    assert "Removing stale Web Push subscription" in caplog.text
+    assert remaining == expected_count
+    assert detail in caplog.text
+    if status_code == 403:
+        assert "preserving subscription" in caplog.text
+    else:
+        assert "Web Push delivery finished" in caplog.text
 
 
 def test_get_vapid_validates_configured_public_key_matches_private(monkeypatch):
@@ -213,4 +265,14 @@ def test_get_vapid_validates_configured_public_key_matches_private(monkeypatch):
     monkeypatch.setattr(web_push, "_vapid_cache", None)
     monkeypatch.setenv("VAPID_PUBLIC_KEY", "a-different-public-key")
     with pytest.raises(RuntimeError, match="does not match"):
+        asyncio.run(web_push.get_vapid(None))
+
+
+def test_production_vapid_requires_configured_pair_and_never_generates(monkeypatch):
+    monkeypatch.setattr(web_push, "_vapid_cache", None)
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("VAPID_PRIVATE_KEY", raising=False)
+    monkeypatch.delenv("VAPID_PUBLIC_KEY", raising=False)
+
+    with pytest.raises(RuntimeError, match="Production requires the stable VAPID"):
         asyncio.run(web_push.get_vapid(None))

@@ -11,7 +11,11 @@ Set `APP_ENV=production`. Startup validates these settings and fails before serv
 - `RESEND_API_KEY` for transactional email delivery and `EMAIL_FROM` set to a sender on the verified domain, such as `Distro Logistics <onboarding@distrologistics.ge>`.
 - `WEBHOOK_ALLOWED_IPS`, a comma-separated list of canonical CIDR ranges. Do not use `0.0.0.0/0` or `::/0`.
 - `BANK_WEBHOOK_SECRET` and `INVOICE_WEBHOOK_SECRET`, each at least 32 bytes
+- `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` as the matching, permanent Web Push key pair; keep both unchanged across deploys. The backend validates the pair at startup and serves the matching public key to the frontend.
+- `VAPID_CLAIM_EMAIL` (or `VAPID_SUBJECT`) for the Web Push sender identity.
 - `JWT_SECRET`, at least 32 bytes
+
+For a deployment previously using the MongoDB `push_config` fallback, copy that deployment's existing VAPID pair into the secret manager before enabling this production check. Do not generate a replacement pair: existing browser subscriptions are bound to the original public key.
 
 Generate a key outside the application and inject it from a KMS/secrets manager; do not commit it or put it in MongoDB:
 

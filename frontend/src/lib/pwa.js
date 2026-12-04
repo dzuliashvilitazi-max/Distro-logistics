@@ -5,6 +5,16 @@ const listeners = new Set();
 const notify = () => listeners.forEach((fn) => fn());
 
 const PWA_LAUNCH_KEY = "distro-pwa-launch";
+const SERVICE_WORKER_SCOPE = "/";
+
+async function updateServiceWorker() {
+  const existing = await navigator.serviceWorker.getRegistration(SERVICE_WORKER_SCOPE);
+  if (existing) {
+    await existing.update();
+    return existing;
+  }
+  return navigator.serviceWorker.register("/sw.js", { scope: SERVICE_WORKER_SCOPE });
+}
 
 export function checkStandalone() {
   if (typeof window === "undefined") return false;
@@ -57,7 +67,7 @@ export function registerServiceWorker() {
   // Service worker is production-only so dev hot reload is never served stale files.
   if (import.meta.env.PROD) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((error) => {
+      updateServiceWorker().catch((error) => {
         console.error("Service worker registration failed:", error);
       });
     });

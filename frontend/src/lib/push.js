@@ -1,6 +1,7 @@
 import { api } from "@/lib/api";
 
 let preparedPushContextPromise;
+const SERVICE_WORKER_SCOPE = "/";
 
 const supported = () =>
   typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
@@ -26,10 +27,10 @@ function applicationServerKeyMatches(subscription, expectedKey) {
 
 // The service worker is only registered in production builds (see lib/pwa.js), so push works there.
 async function registration() {
-  const existing = await navigator.serviceWorker.getRegistration();
+  const existing = await navigator.serviceWorker.getRegistration(SERVICE_WORKER_SCOPE);
   if (existing) return existing.active ? existing : navigator.serviceWorker.ready;
   if (!import.meta.env.PROD) return null;
-  await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+  await navigator.serviceWorker.register("/sw.js", { scope: SERVICE_WORKER_SCOPE });
   return navigator.serviceWorker.ready;
 }
 
@@ -50,14 +51,12 @@ export function preparePushSubscription() {
         type: applicationServerKey.constructor.name,
         length: applicationServerKey.length,
       });
-      let subscription = await reg.pushManager.getSubscription();
-      if (subscription && !applicationServerKeyMatches(subscription, applicationServerKey)) {
-        console.warn("Push VAPID key changed; rotating browser subscription");
-        await api.post("/push/unsubscribe", { endpoint: subscription.endpoint });
-        await subscription.unsubscribe();
-        subscription = null;
+      const subscription = await reg.pushManager.getSubscription();
+      const keyMismatch = Boolean(subscription && !applicationServerKeyMatches(subscription, applicationServerKey));
+      if (keyMismatch) {
+        console.error("Existing push subscription uses a different VAPID key; preserving it. Check backend key configuration.");
       }
-      return { reg, applicationServerKey, subscription };
+      return { reg, applicationServerKey, subscription, keyMismatch };
     }).catch((error) => {
       preparedPushContextPromise = null;
       throw error;
@@ -87,27 +86,35 @@ function savePushSubscription(subscription) {
     });
 }
 
+  function createPushSubscription(context) {
+    let subscriptionPromise;
+    try {
+      subscriptionPromise = context.reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: context.applicationServerKey,
+      });
+    } catch (error) {
+      logSubscribeError(error, context.applicationServerKey);
+      return Promise.reject(error);
+    }
+    return subscriptionPromise.catch((error) => {
+      logSubscribeError(error, context.applicationServerKey);
+      throw error;
+    });
+  }
+
 /** Subscribes on a user gesture and binds this browser to the signed-in user. */
 export function subscribeToPush() {
   if (!supported() || Notification.permission !== "granted") return Promise.resolve(false);
   return preparePushSubscription().then((context) => {
     if (!context) return false;
-    let subscriptionPromise = Promise.resolve(context.subscription);
-    if (!context.subscription) {
-      try {
-        subscriptionPromise = context.reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: context.applicationServerKey,
-        });
-      } catch (error) {
-        logSubscribeError(error, context.applicationServerKey);
-        return Promise.reject(error);
-      }
-      subscriptionPromise = subscriptionPromise.catch((error) => {
-        logSubscribeError(error, context.applicationServerKey);
-        throw error;
-      });
+    if (context.keyMismatch) {
+      preparedPushContextPromise = null;
+      throw new Error("Push subscription is preserved; backend VAPID configuration must match its original key.");
     }
+    const subscriptionPromise = context.subscription
+      ? Promise.resolve(context.subscription)
+      : createPushSubscription(context);
     return subscriptionPromise.then((subscription) => {
       context.subscription = subscription;
       return savePushSubscription(subscription);
@@ -133,12 +140,22 @@ function logSubscribeError(error, applicationServerKey) {
   });
 }
 
-/** Rebind an existing subscription after login without creating one outside a click. */
+/** Rebind an existing subscription after login or recover a missing one after prior consent. */
 export function syncExistingPushSubscription() {
   if (!supported() || Notification.permission !== "granted") return Promise.resolve(false);
   return preparePushSubscription().then((context) => {
-    if (!context?.subscription) return false;
-    return savePushSubscription(context.subscription);
+    if (!context) return false;
+    if (context.keyMismatch) {
+      preparedPushContextPromise = null;
+      return false;
+    }
+    const subscriptionPromise = context.subscription
+      ? Promise.resolve(context.subscription)
+      : createPushSubscription(context);
+    return subscriptionPromise.then((subscription) => {
+      context.subscription = subscription;
+      return savePushSubscription(subscription);
+    });
   });
 }
 
@@ -160,18 +177,20 @@ export function enablePush() {
 }
 
 /** Called on logout so the next person on this device does not receive the previous user's pushes. */
-export async function unsubscribeFromPush(token) {
+export async function unbindPushFromAccount(token) {
   if (!supported()) return;
+  preparedPushContextPromise = null;
   try {
-    const reg = await navigator.serviceWorker.getRegistration();
+    const reg = await navigator.serviceWorker.getRegistration(SERVICE_WORKER_SCOPE);
     const subscription = reg && await reg.pushManager.getSubscription();
-    if (!subscription) return;
-    // The session token is cleared right after logout, so it is passed explicitly.
+    if (!subscription) {
+      return;
+    }
+    // Remove the account binding, but keep the browser subscription for the next login.
     await api.post("/push/unsubscribe", { endpoint: subscription.endpoint }, {
       headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     });
-    await subscription.unsubscribe();
   } catch (error) {
-    console.warn("Could not remove push subscription:", error);
+    console.warn("Could not unbind push subscription from account:", error);
   }
 }

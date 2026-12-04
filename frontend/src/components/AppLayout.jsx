@@ -163,14 +163,14 @@ function NotificationBell({ onPermissionChange, onPushContextReady, requiresHome
     return () => clearInterval(t);
   }, []);
 
-  // Preload the worker/key; never create a new subscription from an effect.
+  // Reuse a granted subscription, recovering it only if the browser no longer has one.
   useEffect(() => {
     if (!("Notification" in window)) return undefined;
     onPermissionChange(Notification.permission);
     preparePushSubscription()
       .then((context) => {
         onPushContextReady(Boolean(context));
-        if (Notification.permission === "granted" && context?.subscription) return syncExistingPushSubscription();
+        if (Notification.permission === "granted") return syncExistingPushSubscription();
         return false;
       })
       .catch((error) => {
@@ -538,7 +538,7 @@ export function AppLayout({ children }) {
                     <Download className="mr-2 h-4 w-4" /> {t("pwa.install")}
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuItem onClick={() => { logout(); navigate("/login"); }} data-testid="logout-btn">
+                <DropdownMenuItem onClick={async () => { await logout(); navigate("/login"); }} data-testid="logout-btn">
                   <LogOut className="mr-2 h-4 w-4" /> {t("common.signOut")}
                 </DropdownMenuItem>
               </DropdownMenuContent>

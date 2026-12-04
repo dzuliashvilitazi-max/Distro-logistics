@@ -12578,6 +12578,7 @@ async def startup():
     # database costs hundreds of ms, so the rest runs in the background.
     safeguards.validate_production_environment(os.environ)
     await wait_for_database()
+    await web_push.get_vapid(db)
     await migrate_sensitive_fields()
     await clear_simulated_payment_cards()
     await db.invoices.create_index("payment_reference_normalized", unique=True, sparse=True)
