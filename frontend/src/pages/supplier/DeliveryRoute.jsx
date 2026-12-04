@@ -12,7 +12,7 @@ import {
 } from "@/lib/navigation";
 import { toast } from "sonner";
 import {
-  ArrowDown, ArrowUp, CalendarClock, Clock3, Copy, LocateFixed, MapPin, Navigation, Phone, Route as RouteIcon,
+  ArrowDown, ArrowUp, CalendarClock, ChevronDown, ClipboardList, Clock3, Copy, LocateFixed, MapPin, Navigation, Phone, Route as RouteIcon,
   Trash2, Truck, UserRound, Map as MapIcon, TriangleAlert,
 } from "lucide-react";
 
@@ -622,7 +622,7 @@ export default function DeliveryRoute() {
               <div className="my-4 h-px bg-border" />
               <ol className="max-h-[480px] space-y-2 overflow-y-auto pr-1">
                 {route.stops.map((stop, stopIndex) => (
-                  <li key={stop.order_id}>
+                  <li key={`${route.id}-${stop.order_id}`}>
                     <div className={`rounded-xl border p-3 transition-all duration-200 ${
                       selectedStop === stop.order_id
                         ? "border-processing/50 bg-processing/10"
@@ -695,6 +695,7 @@ export default function DeliveryRoute() {
                           {t("route.yandexNavigation")}
                         </button>
                       </div>}
+                      <RouteStopOrderDetails routeId={route.id} stop={stop} />
                     </div>
                   </li>
                 ))}
@@ -822,6 +823,99 @@ export default function DeliveryRoute() {
           </ol>
         </DialogContent>
       </Dialog>
+    </div>
+  );
+}
+
+function RouteStopOrderDetails({ routeId, stop }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [order, setOrder] = useState(null);
+  const regionId = `route-order-details-${stop.order_id}`;
+
+  const loadOrder = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const { data } = await api.get(
+        `/delivery-routes/${encodeURIComponent(routeId)}/orders/${encodeURIComponent(stop.order_id)}`,
+      );
+      setOrder(data);
+    } catch (requestError) {
+      setError(formatApiError(requestError.response?.data?.detail) || t("route.orderLoadError"));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const toggleOrder = () => {
+    const nextOpen = !open;
+    setOpen(nextOpen);
+    if (nextOpen && !order && !loading) loadOrder();
+  };
+
+  return (
+    <div className="mt-3 border-t border-border/70 pt-3">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="w-full justify-between"
+        aria-expanded={open}
+        aria-controls={regionId}
+        data-testid={`route-order-details-toggle-${stop.order_id}`}
+        onClick={toggleOrder}
+      >
+        <span className="flex min-w-0 items-center gap-2 text-left">
+          <ClipboardList className="h-4 w-4 shrink-0 text-highlight" />
+          <span className="truncate">{t("route.fullOrderList")}</span>
+        </span>
+        <ChevronDown className={`h-4 w-4 shrink-0 transition-transform ${open ? "rotate-180" : ""}`} />
+      </Button>
+      {open && <div id={regionId} className="mt-3 rounded-lg border border-border bg-background/50 p-3" data-testid={`route-order-details-${stop.order_id}`}>
+        {loading ? <p className="py-4 text-center text-xs text-muted-foreground" aria-busy="true">{t("route.orderLoading")}</p>
+          : error ? <div role="alert" className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs text-rose-500">
+            <span>{error}</span>
+            <Button type="button" size="sm" variant="outline" onClick={loadOrder}>{t("route.orderRetry")}</Button>
+          </div>
+            : order && <>
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
+                <div className="min-w-0">
+                  <p className="font-mono text-xs font-semibold text-foreground">{order.order_no}</p>
+                  <p className="mt-1 break-words text-xs text-muted-foreground">{order.retailer_name || stop.retailer_name}</p>
+                </div>
+                <span className="rounded-full bg-info/10 px-2 py-1 text-[10px] font-medium text-info">{t(`status.${order.status}`)}</span>
+              </div>
+              {order.items.length ? <ul className="divide-y divide-border" aria-label={t("route.orderItems")}>
+                {order.items.map((item, index) => (
+                  <li key={`${item.name}-${index}`} className="grid grid-cols-2 gap-x-3 gap-y-2 py-3 text-xs sm:grid-cols-[minmax(0,1fr)_5rem_6rem_6rem]">
+                    <div className="col-span-2 min-w-0 sm:col-span-1">
+                      <p className="text-[10px] text-muted-foreground sm:hidden">{t("route.orderProduct")}</p>
+                      <p className="break-words font-medium text-foreground">{item.name || "—"}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-muted-foreground">{t("route.orderQuantity")}</p>
+                      <p className="mt-0.5 font-mono tabular-nums text-foreground">{item.quantity}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-muted-foreground">{t("route.orderUnitPrice")}</p>
+                      <p className="mt-0.5 font-mono tabular-nums text-foreground">₾{Number(item.unit_price).toFixed(2)}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-muted-foreground">{t("route.orderLineTotal")}</p>
+                      <p className="mt-0.5 font-mono font-semibold tabular-nums text-foreground">₾{Number(item.line_total).toFixed(2)}</p>
+                    </div>
+                  </li>
+                ))}
+              </ul> : <p className="py-4 text-center text-xs text-muted-foreground">{t("route.noOrderItems")}</p>}
+              <div className="flex items-center justify-between gap-3 border-t border-border pt-3 text-sm">
+                <span className="font-semibold text-muted-foreground">{t("route.orderTotal")}</span>
+                <span className="font-mono font-bold tabular-nums text-foreground">₾{Number(order.total).toFixed(2)}</span>
+              </div>
+            </>}
+      </div>}
     </div>
   );
 }

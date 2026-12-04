@@ -161,6 +161,41 @@ def test_shared_driver_location_is_persisted_and_broadcast(monkeypatch):
         teardown_function()
 
 
+def test_route_order_details_returns_all_lines_and_scopes_orders_to_owned_route(monkeypatch):
+    client, db, _sockets = setup(monkeypatch)
+    db.orders.rows[0].update({
+        "warehouse_id": "warehouse-1", "order_no": "ORD-97B3DB8C", "retailer_name": "SPAR", "total": 11,
+        "items": [
+            {"name": "Tea", "quantity": 2, "unit_price": 3.5},
+            {"product_name": "Sugar", "quantity": 1, "unit_price": 4},
+        ],
+    })
+    supplier = {"id": "supplier-1", "role": "supplier", "supplier_access_role": "global_admin"}
+    server.app.dependency_overrides[server.get_current_user] = lambda: supplier
+    try:
+        response = client.get("/api/delivery-routes/route-1/orders/order-1")
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["order_no"] == "ORD-97B3DB8C"
+        assert data["retailer_name"] == "SPAR"
+        assert data["total"] == 11
+        assert data["items"] == [
+            {"name": "Tea", "quantity": 2, "unit_price": 3.5, "line_total": 7},
+            {"name": "Sugar", "quantity": 1, "unit_price": 4, "line_total": 4},
+        ]
+
+        other_order = client.get("/api/delivery-routes/route-1/orders/order-not-on-route")
+        assert other_order.status_code == 404
+
+        server.app.dependency_overrides[server.get_current_user] = lambda: {
+            **supplier, "id": "another-supplier",
+        }
+        foreign_route = client.get("/api/delivery-routes/route-1/orders/order-1")
+        assert foreign_route.status_code == 404
+    finally:
+        teardown_function()
+
+
 def test_supplier_live_snapshot_includes_route_progress_and_owned_drivers(monkeypatch):
     client, db, _sockets = setup(monkeypatch)
     db.orders.rows.append({

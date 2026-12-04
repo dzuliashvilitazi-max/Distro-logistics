@@ -7490,6 +7490,48 @@ async def list_completed_delivery_routes(
     ).sort("completed_at", -1).to_list(100)
 
 
+@api.get("/delivery-routes/{route_id}/orders/{order_id}")
+async def delivery_route_order_details(
+    route_id: str, order_id: str, warehouse_id: Optional[str] = None,
+    user: dict = Depends(require_role("supplier")),
+):
+    require_supplier_permission(user, "routes")
+    owner_id = supplier_owner_id(user)
+    selected_warehouse_id = await supplier_warehouse_id(user, warehouse_id)
+    route_query = {"id": route_id, "supplier_id": owner_id}
+    if selected_warehouse_id:
+        route_query["warehouse_id"] = selected_warehouse_id
+    route = await db.delivery_routes.find_one(route_query, {"_id": 0, "stops": 1})
+    if not route or not any(stop.get("order_id") == order_id for stop in route.get("stops", [])):
+        raise HTTPException(404, "Order is not part of this delivery route.")
+
+    order_query = {"id": order_id, "supplier_id": owner_id}
+    if route.get("warehouse_id"):
+        order_query["warehouse_id"] = route["warehouse_id"]
+    order = await db.orders.find_one(order_query, {
+        "_id": 0, "id": 1, "order_no": 1, "retailer_name": 1,
+        "status": 1, "total": 1, "items": 1,
+    })
+    if not order:
+        raise HTTPException(404, "Order not found.")
+
+    items = []
+    for item in order.get("items", []):
+        quantity = item.get("quantity", 0)
+        unit_price = moneylib.q(item.get("unit_price", 0))
+        items.append({
+            "name": item.get("name") or item.get("product_name") or "",
+            "quantity": quantity,
+            "unit_price": moneylib.as_json(unit_price),
+            "line_total": moneylib.as_json(moneylib.q(moneylib.dec(quantity) * unit_price)),
+        })
+    return {
+        "order_id": order["id"], "order_no": order.get("order_no", order["id"]),
+        "retailer_name": order.get("retailer_name", ""), "status": order.get("status", ""),
+        "total": moneylib.as_json(moneylib.q(order.get("total", 0))), "items": items,
+    }
+
+
 async def _supplier_live_driver_snapshot(supplier_id: str, warehouse_id: Optional[str] = None) -> List[dict]:
     query = {"supplier_id": supplier_id, "status": "assigned", "tracking_active": True}
     if warehouse_id:
