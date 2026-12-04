@@ -25,8 +25,6 @@ API = f"{BASE_URL}/api"
 
 ADMIN_EMAIL = "mgv67mk2j5@privaterelay.appleid.com"
 ADMIN_PASSWORD = "Admin@123"
-DEMO_SUPPLIER = "metro@distro.com"
-DEMO_PASSWORD = "Password@123"
 
 
 def _unique_email(prefix="qa_user"):
@@ -221,8 +219,3 @@ class TestSeededAccounts:
         assert r.status_code == 200, r.text
         assert "token" in r.json()
         assert r.json()["user"].get("email_verified") is True
-
-    def test_demo_supplier_login_without_otp(self):
-        r = requests.post(f"{API}/auth/login", json={"email": DEMO_SUPPLIER, "password": DEMO_PASSWORD})
-        assert r.status_code == 200, r.text
-        assert "token" in r.json()

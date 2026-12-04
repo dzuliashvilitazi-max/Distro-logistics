@@ -38,9 +38,10 @@ B2B Distribution & Logistics web app. Three roles — Supplier/Distributor, Reta
 - **Crons**: generate-invoices (monthly) + billing-check (daily: mark overdue, freeze, email reminders). Bearer WEBHOOK_CRON_SECRET, 401 without.
 - **Admin issuer settings** in Admin Settings (legal name, tax ID, IBAN).
 
-### Card Payments & Distributor Commission Billing (2026-06) — simulated legacy card path + hosted bank checkout
-- **Constraint**: Stripe does not operate in Georgia (claimable sandbox returned `country_not_supported`), so a self-contained payment simulator (`backend/payments.py`) was built — Luhn/expiry/CVC validation, a temporary authorization hold on add-card, and token-only storage (brand+last4, no PAN/CVC). It can be replaced with a supported local provider. No real money moves.
-- **Card on file** (`/api/payments/cards` add/get/delete) is managed from Profile settings. Legacy simulated card checkout remains for the old `online` order method; hosted TBC/BOG checkouts verify real provider responses.
+### Payments & Distributor Commission Billing (2026-06)
+- **Card on file** is unavailable. The card endpoints fail closed with `CARD_ON_FILE_UNAVAILABLE`; no card-number validation, simulated token, authorization hold, or saved-card charge is performed. Legacy simulated card metadata is cleared during startup.
+- **Hosted checkout** uses TBC/BOG provider responses and signed/validated callbacks. An order or invoice is not marked paid based on a client redirect or a fabricated success response. The legacy `online` method that had no real provider checkout is rejected.
+- **Manual transfer confirmation** by a supplier is recorded as `supplier_manual` with `bank_verified=false`; it is not represented as a bank-confirmed payment. Bank callbacks use separate provenance.
 - **Online checkout** (`payment_method:"online"`): the buyer's full order amount is recorded; no platform commission is withheld or payout is created. The distributor's commission is accrued after delivery and invoiced with all other payment methods.
 - **Smart invoicing**: all delivered, non-external orders accrue commission from their order-time rate snapshot, including paid-at-checkout orders. Admin financials separates sales, accrued commission, unpaid invoices and invoice payments.
 - **Manual invoice payment**: distributor owners initiate hosted TBC/BOG invoice checkout. Invoice status changes only after exact amount/currency confirmation from the provider. Saved cards are never charged automatically. Overdue freezes remain enforced.
@@ -50,10 +51,10 @@ B2B Distribution & Logistics web app. Three roles — Supplier/Distributor, Reta
 - Registration requires a mandatory "I agree to the Terms of Service and Privacy Policy" checkbox with clickable links; Create account is disabled until checked (backend also rejects with 400 if `accept_terms` is not true).
 - Consent audit recorded at signup: `terms_accepted`, `terms_accepted_at` (UTC), `terms_accepted_ip` (first X-Forwarded-For hop), `terms_version` on the user, plus an immutable record in the `terms_acceptances` collection (user_id, email, role, version, timestamp, ip, user_agent).
 
-### Profile persistence fix + Email verification OTP (2026-06) — tested 11/11 + e2e
+### Profile persistence fix + Email verification OTP (2026-06)
 - **Persistence bug fixed**: `phone` was hard-coded empty on register and `category` didn't exist. Added `phone` + `category` to RegisterIn/register and `category` to ProfileIn; all registration fields (business_name, tax ID, phone, address, city, category, contact name, bank/IBAN, establishment, role) now persist and are editable in Profile without data loss.
-- **Mandatory email verification (6-digit OTP)**: register creates `email_verified=false`, issues a hashed OTP (10-min expiry, `db.email_otps`), emails it via Resend and mirrors it to backend logs for testing; register returns `{verification_required,email}` (no token). Login is gated with 403 `EMAIL_NOT_VERIFIED` (re-issues OTP). New endpoints: `/api/auth/verify-otp`, `/api/auth/resend-otp` (45s throttle, 5-attempt lockout). Disposable/fake email domains rejected at register.
-- Post-signup verification screen (OTP entry + resend); on success user lands in dashboard with saved details. Seeded/admin accounts backfilled `email_verified=true` on startup so demos log in directly.
+- **Mandatory email verification (6-digit OTP)**: registration creates `email_verified=false`, stores only a hashed OTP (10-minute expiry, `db.email_otps`), and reports delivery failure instead of claiming success. OTP values are logged only in development/test environments. Login and invited-staff password reset require `email_verified=true`; missing flags do not imply verification. `/api/auth/verify-otp` and `/api/auth/resend-otp` enforce expiry, attempt limits, and resend throttling. Disposable email domains are rejected at registration.
+- Phone OTP is explicitly unavailable and returns 410; no phone number is claimed as verified. Only the environment-configured primary admin is created/repaired as verified at startup. Legacy demo-account cleanup is opt-in via `PURGE_LEGACY_DEMO_ACCOUNTS=true`.
 
 ## Endpoints (billing)
 - GET /api/invoices (supplier own / admin all) · GET /api/invoices/{id}/pdf

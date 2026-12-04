@@ -1,8 +1,11 @@
 from types import SimpleNamespace
+import sys
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 
 
@@ -55,16 +58,16 @@ def _registration_payload(email, **overrides):
     }
 
 
-def test_legacy_phone_otp_endpoints_succeed_without_phone_or_sms(auth_client):
-    client, database, _issued_emails = auth_client
+def test_legacy_phone_otp_endpoints_do_not_claim_verification(auth_client):
+    client, _database, _issued_emails = auth_client
 
     requested = client.post("/api/phone-otp")
     verified = client.post("/api/verify-otp")
 
-    assert requested.status_code == 200
-    assert requested.json()["verification_required"] is False
-    assert verified.status_code == 200
-    assert verified.json()["verified"] is True
+    assert requested.status_code == 410
+    assert requested.json()["detail"]["code"] == "PHONE_OTP_UNAVAILABLE"
+    assert verified.status_code == 410
+    assert verified.json()["detail"]["code"] == "PHONE_OTP_UNAVAILABLE"
 
 
 def test_registration_without_phone_uses_email_verification_only(auth_client):
@@ -73,7 +76,9 @@ def test_registration_without_phone_uses_email_verification_only(auth_client):
     response = client.post("/api/auth/register", json=_registration_payload("no-phone@example.com"))
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"verification_required": True, "email": "no-phone@example.com"}
+    assert response.json() == {
+        "verification_required": True, "email": "no-phone@example.com", "email_sent": False,
+    }
     account = database.users.rows[0]
     assert account["phone"] == ""
     assert "phone_verified" not in account
@@ -90,6 +95,21 @@ def test_registration_with_optional_phone_does_not_require_phone_verification(au
     assert response.status_code == 200, response.text
     assert database.users.rows[0]["phone"] == "+995555112233"
     assert issued_emails == ["with-phone@example.com"]
+
+
+def test_missing_email_verified_flag_does_not_bypass_verification(auth_client, monkeypatch):
+    client, database, _issued_emails = auth_client
+    monkeypatch.setattr(server.login_throttle, "config", lambda: {"enabled": False, "proxy_hops": 0})
+    registration = client.post("/api/auth/register", json=_registration_payload("legacy@example.com"))
+    assert registration.status_code == 200
+    database.users.rows[0].pop("email_verified", None)
+
+    login = client.post("/api/auth/login", json={
+        "email": "legacy@example.com", "password": "valid-password-123",
+    })
+
+    assert login.status_code == 503
+    assert "Verification email could not be sent" in login.json()["detail"]
 
 
 @pytest.mark.parametrize("role", ["retailer", "supplier"])

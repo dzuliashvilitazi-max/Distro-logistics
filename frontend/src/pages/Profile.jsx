@@ -9,7 +9,6 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
 import { StatusBadge } from "@/components/StatusBadge";
-import { CardForm } from "@/components/CardForm";
 import { GEORGIAN_BANKS, normalizeIban, isValidGeIban } from "@/lib/banks";
 import { GeorgianIbanField } from "@/components/GeorgianIbanField";
 import { LogoUpload } from "@/components/BusinessLogo";
@@ -148,7 +147,7 @@ export default function Profile() {
           </div>
           <section className="space-y-2 border-t border-border pt-4" data-testid="payment-methods-settings">
             <h2 className="text-sm font-semibold">{t("prof.paymentMethods")}</h2>
-            <CardForm />
+            <p className="text-sm text-muted-foreground" data-testid="saved-card-unavailable">{t("card.onFileUnavailable")}</p>
           </section>
           <div><Label htmlFor="ad">{user.role === "supplier" ? t("prof.warehouseAddress") : t("prof.deliveryAddress")}</Label><Textarea id="ad" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className="mt-1.5" rows={2} data-testid="profile-address" /></div>
           <Button type="submit" disabled={saving} data-testid="save-profile-btn"><Save className="mr-1.5 h-4 w-4" /> {saving ? t("common.saving") : t("prof.saveChanges")}</Button>

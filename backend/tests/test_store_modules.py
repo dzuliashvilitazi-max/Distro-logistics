@@ -159,6 +159,7 @@ def _install(monkeypatch, user):
         "store_expenses": Collection(),
         "notifications": Collection(),
         "login_throttle": Collection(),
+        "email_otps": Collection(),
         "orders": orders,
         "products": Collection([{"id": "product-1", "name": "Tea", "sku": "TEA-1"}]),
         "users": Collection([
@@ -258,6 +259,7 @@ def test_profile_email_updates_independently_and_checks_uniqueness(monkeypatch):
 
     async def issue_otp(email, _name):
         verification_emails.append(email)
+        return True
 
     monkeypatch.setattr(server, "verify_password", lambda _password, _hash: True)
     monkeypatch.setattr(server, "issue_otp", issue_otp)
@@ -618,6 +620,10 @@ def test_retailer_order_feed_defaults_to_active_branch(monkeypatch):
 
 def test_store_owner_invites_branch_staff_and_requires_password_change(monkeypatch):
     client, db = _install(monkeypatch, {"id": "store-1", "role": "retailer", "business_name": "Store"})
+    async def issue_otp(_email, _name):
+        return True
+
+    monkeypatch.setattr(server, "issue_otp", issue_otp)
     try:
         response = client.post("/api/store/staff", json={
             "name": "Branch Lead", "email": "lead@example.com",
@@ -629,6 +635,20 @@ def test_store_owner_invites_branch_staff_and_requires_password_change(monkeypat
         assert invitation["role"] == "branch_manager"
         assert invitation["temporary_password"]
 
+        login_response = client.post("/api/auth/login", json={
+            "email": invitation["email"], "password": invitation["temporary_password"],
+        })
+        assert login_response.status_code == 403
+        assert login_response.json()["detail"] == "EMAIL_NOT_VERIFIED"
+
+        reset_response = client.post("/api/auth/staff-first-password", json={
+            "email": invitation["email"], "temporary_password": invitation["temporary_password"],
+            "new_password": "Longer-Secure-Password-123",
+        })
+        assert reset_response.status_code == 403
+        assert reset_response.json()["detail"] == "EMAIL_NOT_VERIFIED"
+
+        db.users.rows[-1]["email_verified"] = True
         login_response = client.post("/api/auth/login", json={
             "email": invitation["email"], "password": invitation["temporary_password"],
         })

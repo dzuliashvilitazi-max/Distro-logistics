@@ -16,7 +16,9 @@ function initializeWhatsAppClient() {
     authStrategy: new LocalAuth({ dataPath: process.env.WHATSAPP_SESSION_DIR || ".wwebjs_auth" }),
     puppeteer: { args: ["--no-sandbox", "--disable-setuid-sandbox"] },
   });
+  let rejectReady;
   readyPromise = new Promise((resolve, reject) => {
+    rejectReady = reject;
     client.on("qr", (qr) => {
       console.log("[whatsapp] Scan this QR code with WhatsApp (Linked devices):");
       qrcode.generate(qr, { small: true });
@@ -40,8 +42,13 @@ function initializeWhatsAppClient() {
   readyPromise.catch(() => {});
   client.initialize().catch((error) => {
     console.error(`[whatsapp] Initialization failed: ${error.message}`);
+    rejectReady(error);
   });
   return readyPromise;
+}
+
+function isWhatsAppReady() {
+  return Boolean(client && ready);
 }
 
 // 9955XXXXXXXX@c.us — strips spaces, '+', other symbols and leading zeros.
@@ -83,4 +90,4 @@ async function sendWhatsAppOrderAlert(distributorPhone, orderDetails) {
   }
 }
 
-module.exports = { initializeWhatsAppClient, sendWhatsAppOrderAlert, formatOrderMessage, toChatId };
+module.exports = { initializeWhatsAppClient, isWhatsAppReady, sendWhatsAppOrderAlert, formatOrderMessage, toChatId };

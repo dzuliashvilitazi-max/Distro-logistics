@@ -3,7 +3,7 @@
 const crypto = require("crypto");
 const express = require("express");
 const { newOrderHandler } = require("./controllers/orderController");
-const { initializeWhatsAppClient } = require("./services/whatsappService");
+const { initializeWhatsAppClient, isWhatsAppReady } = require("./services/whatsappService");
 
 const app = express();
 app.use(express.json({ limit: "100kb" }));
@@ -20,6 +20,10 @@ function requireSecret(req, res, next) {
 }
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
+app.get("/ready", (_req, res) => {
+  const ready = isWhatsAppReady();
+  return res.status(ready ? 200 : 503).json({ ready });
+});
 app.post("/notify/new-order", requireSecret, newOrderHandler);
 
 if (require.main === module) {

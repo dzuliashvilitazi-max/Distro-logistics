@@ -1,11 +1,13 @@
-import secrets
 from datetime import datetime, timedelta, timezone
 
 import asyncio
 import pytest
+import sys
+from pathlib import Path
 from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 
 REAL_NOTIFY = server.notify
@@ -22,24 +24,6 @@ INVOICE = {
     "due_date": (datetime.now(timezone.utc) + timedelta(days=4)).isoformat(),
     "created_at": datetime.now(timezone.utc).isoformat(),
 }
-
-
-def _luhn_valid(number):
-    digits = [int(value) for value in number]
-    checksum = 0
-    parity = len(digits) % 2
-    for index, digit in enumerate(digits):
-        if index % 2 == parity:
-            digit *= 2
-            if digit > 9:
-                digit -= 9
-        checksum += digit
-    return checksum % 10 == 0
-
-
-def _generated_card_number():
-    prefix = "4" + "".join(str(secrets.randbelow(10)) for _ in range(14))
-    return next(prefix + str(check_digit) for check_digit in range(10) if _luhn_valid(prefix + str(check_digit)))
 
 
 @pytest.fixture
@@ -160,19 +144,45 @@ def test_admin_cannot_mark_invoice_paid_without_confirmation(invoice_client):
     assert invoice["status"] == "pending"
 
 
-def test_card_validation_decline_returns_payment_error(invoice_client, monkeypatch):
-    client, _database = invoice_client
+def test_manual_bank_transfer_confirmation_is_not_labeled_automatic(invoice_client, monkeypatch):
+    client, database = invoice_client
+    order = {
+        "id": "manual-transfer-order", "order_no": "ORDER-1", "supplier_id": "supplier-1", "retailer_id": "retailer-1",
+        "status": "Pending Payment", "payment_method": "bank_transfer", "payment_reference": "REF-ORDER-1",
+        "total": 40, "amount_paid": 0, "items": [], "payment_entries": [],
+    }
+    asyncio.run(database.orders.insert_one(order))
 
-    def decline_hold(*_args):
-        raise server.CardError("Card was declined")
+    async def no_op_status(*_args, **_kwargs):
+        return None
 
-    monkeypatch.setattr(server, "simulate_hold", decline_hold)
+    monkeypatch.setattr(server, "apply_order_status", no_op_status)
+    response = client.post("/api/supplier/orders/manual-transfer-order/confirm-bank-transfer")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "verification_source": "supplier_manual", "bank_verified": False}
+    updated = asyncio.run(database.orders.find_one({"id": order["id"]}))
+    entry = updated["payment_entries"][0]
+    assert entry["verification_source"] == "supplier_manual"
+    assert entry["recorded_by"] == "supplier-1"
+    assert entry["automatic"] is False
+
+
+def test_saved_card_route_is_explicitly_unavailable(invoice_client):
+    client, database = invoice_client
     response = client.post("/api/payments/cards", json={
-        "number": _generated_card_number(), "exp": "12/30", "cvc": "123", "name": "Account holder",
+        "number": "4111111111111111", "exp": "12/30", "cvc": "123", "name": "Account holder",
     })
 
-    assert response.status_code == 402
-    assert response.json()["detail"].startswith("Card validation failed")
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "CARD_ON_FILE_UNAVAILABLE"
+    cards = client.get("/api/payments/cards")
+    assert cards.status_code == 200
+    assert cards.json() == {"card": None, "cards": [], "available": False}
+    asyncio.run(server.clear_simulated_payment_cards())
+    supplier = asyncio.run(database.users.find_one({"id": "supplier-1"}))
+    assert "payment_cards" not in supplier
+    assert "card_verified" not in supplier
 
 
 def test_billing_check_never_charges_saved_card_automatically(invoice_client):
@@ -190,11 +200,33 @@ def test_billing_check_never_charges_saved_card_automatically(invoice_client):
     assert supplier["billing_frozen"] is True
 
 
-def test_unpaid_invoice_pushes_one_card_reminder_when_no_card_is_saved(invoice_client, monkeypatch):
+def test_due_soon_email_failure_is_not_recorded_as_sent(invoice_client, monkeypatch):
+    _client, database = invoice_client
+    asyncio.run(database.users.update_one(
+        {"id": "supplier-1"}, {"$set": {"email": "supplier@example.ge"}},
+    ))
+    asyncio.run(database.invoices.update_one({"id": "invoice-1"}, {"$set": {
+        "due_date": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        "due_label": "tomorrow",
+    }}))
+
+    async def email_failure(**_kwargs):
+        return False
+
+    monkeypatch.setattr(server, "try_send_email", email_failure)
+    asyncio.run(server.do_billing_check())
+
+    invoice = asyncio.run(database.invoices.find_one({"id": "invoice-1"}))
+    assert invoice["due_soon_reminder_email_status"] == "failed"
+    assert invoice["due_soon_reminder_email_attempted_at"]
+    assert "due_soon_reminder_email_sent_at" not in invoice
+
+
+def test_unpaid_invoice_pushes_one_manual_payment_reminder(invoice_client, monkeypatch):
     _client, database = invoice_client
     scheduled_pushes = []
-    asyncio.run(database.users.update_one(
-        {"id": "supplier-1"}, {"$unset": {"payment_cards": "", "card_verified": ""}},
+    asyncio.run(database.invoices.update_one(
+        {"id": "invoice-1"}, {"$set": {"card_reminder_sent": True}},
     ))
     monkeypatch.setattr(server, "notify", REAL_NOTIFY)
     monkeypatch.setattr(server.web_push, "schedule", lambda _db, notification: scheduled_pushes.append(notification))
@@ -203,10 +235,11 @@ def test_unpaid_invoice_pushes_one_card_reminder_when_no_card_is_saved(invoice_c
     asyncio.run(server.do_billing_check())
 
     assert len(scheduled_pushes) == 1
-    assert scheduled_pushes[0]["id"] == "invoice-card-reminder-invoice-1"
+    assert scheduled_pushes[0]["id"] == "invoice-payment-method-reminder-invoice-1"
     assert scheduled_pushes[0]["invoice_id"] == "invoice-1"
+    assert "ბანკის checkout" in scheduled_pushes[0]["text"]
     invoice = asyncio.run(database.invoices.find_one({"id": "invoice-1"}))
-    assert invoice["card_reminder_sent"] is True
+    assert invoice["payment_method_reminder_sent"] is True
 
 
 def test_invoice_pdf_is_downloadable_attachment_with_pdf_payload(invoice_client):

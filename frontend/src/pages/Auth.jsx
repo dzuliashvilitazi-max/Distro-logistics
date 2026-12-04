@@ -26,6 +26,7 @@ export default function Auth({ mode }) {
   const [agreed, setAgreed] = useState(false);
   const [agreedDistributor, setAgreedDistributor] = useState(false);
   const [verifyEmail, setVerifyEmail] = useState(null);
+  const [verificationEmailSent, setVerificationEmailSent] = useState(true);
   const [code, setCode] = useState("");
   const [verifying, setVerifying] = useState(false);
   const [mustChangePassword, setMustChangePassword] = useState(false);
@@ -54,7 +55,9 @@ export default function Auth({ mode }) {
         const res = await register({ ...form, role, accept_terms: true, accept_distributor_agreement: role === "supplier" && agreedDistributor });
         if (res.verification_required) {
           setVerifyEmail(res.email);
-          toast.success(`${t("verify.sentTo")} ${res.email}`);
+          setVerificationEmailSent(res.email_sent !== false);
+          if (res.email_sent === false) toast.error(t("verify.deliveryFailed"));
+          else toast.success(`${t("verify.sentTo")} ${res.email}`);
         } else {
           toast.success(role === "supplier" ? t("auth.supplierCreated") : t("auth.welcomeMsg"));
           navigate("/");
@@ -78,6 +81,7 @@ export default function Auth({ mode }) {
       const detail = err.response?.data?.detail;
       if (detail === "EMAIL_NOT_VERIFIED") {
         setVerifyEmail(form.email);
+        setVerificationEmailSent(true);
         toast.message(t("verify.notVerified"));
       } else if (detail?.code === "PASSWORD_RESET_REQUIRED") {
         setMustChangePassword(true);
@@ -106,7 +110,7 @@ export default function Auth({ mode }) {
   };
 
   const doResend = async () => {
-    try { await resendOtp(verifyEmail); toast.success(t("verify.resent")); }
+    try { await resendOtp(verifyEmail); setVerificationEmailSent(true); toast.success(t("verify.resent")); }
     catch (err) { toast.error(requestErrorMessage(err)); }
   };
 
@@ -116,7 +120,7 @@ export default function Auth({ mode }) {
         <div className="w-full max-w-md text-center" data-testid="verify-screen">
           <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-primary/15"><Mail className="h-8 w-8 text-primary" /></div>
           <h1 className="text-2xl font-extrabold tracking-tight">{t("verify.title")}</h1>
-          <p className="mt-2 text-sm text-muted-foreground">{t("verify.sentTo")} <span className="font-semibold text-foreground" data-testid="verify-email">{verifyEmail}</span>. {t("verify.instruction")}</p>
+          <p className="mt-2 text-sm text-muted-foreground">{verificationEmailSent ? <>{t("verify.sentTo")} <span className="font-semibold text-foreground" data-testid="verify-email">{verifyEmail}</span>. {t("verify.instruction")}</> : t("verify.deliveryFailed")}</p>
           <form onSubmit={doVerify} className="mt-6 space-y-4">
             <Input value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} inputMode="numeric" maxLength={6} placeholder="------" className="h-14 text-center text-2xl font-bold tracking-[0.5em]" data-testid="verify-code-input" />
             <Button type="submit" className="h-11 w-full text-base" disabled={verifying || code.length !== 6} data-testid="verify-submit">

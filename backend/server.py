@@ -56,7 +56,6 @@ from invoices import build_invoice_pdf
 from invoices import build_order_invoice_pdf
 from logos import LogoError, process_upload, save_logo, delete_logo, logo_bytes
 from migrations import migrate_product_media, migrate_store_branches, migrate_store_finance, migrate_supplier_warehouses
-from payments import validate_card, gen_token, simulate_hold, CardError
 from waybills import build_waybill_html
 import web_push
 import sms_service
@@ -1457,7 +1456,8 @@ def clean(doc):
 
 def public_user_document(document: dict) -> dict:
     user = _decrypt_sensitive_fields(dict(document))
-    for field in ("_id", "password_hash", "otp_code_hash", "card_token", "payment_cards", "card_sim_status"):
+    for field in ("_id", "password_hash", "otp_code_hash", "card_token", "payment_cards", "card_sim_status",
+                  "card_verified", "card_brand", "card_last4", "card_expiry", "card_name"):
         user.pop(field, None)
     return user
 
@@ -1593,25 +1593,48 @@ def normalize_georgian_phone(value: str) -> str:
 
 @api.post("/phone-otp")
 async def request_phone_otp():
-    return {"verification_required": False, "message": "Phone verification is disabled."}
+    raise HTTPException(410, {
+        "code": "PHONE_OTP_UNAVAILABLE",
+        "message": "Phone verification is not implemented. Email verification is used for registration.",
+    })
 
 
 @api.post("/verify-otp")
 async def verify_phone_otp():
-    return {"verified": True, "verification_required": False}
+    raise HTTPException(410, {
+        "code": "PHONE_OTP_UNAVAILABLE",
+        "message": "Phone verification is not implemented. No phone number was verified.",
+    })
 
 
-async def issue_otp(email: str, name: str) -> None:
+async def issue_otp(email: str, name: str) -> bool:
+    existing = await db.email_otps.find_one({"email": email})
+    if existing and existing.get("last_sent"):
+        try:
+            elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(existing["last_sent"])).total_seconds()
+        except (TypeError, ValueError):
+            elapsed = 45
+        if elapsed < 45:
+            return existing.get("delivery_status") == "sent"
     code = gen_otp()
     await db.email_otps.update_one({"email": email}, {"$set": {
         "email": email, "code_hash": hash_otp(code),
         "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
-        "attempts": 0, "last_sent": now_iso(),
+        "attempts": 0, "last_sent": now_iso(), "delivery_status": "pending",
     }}, upsert=True)
     if os.environ.get("APP_ENV", "").strip().lower() in {"development", "dev", "test", "testing"}:
         log.info(f"[OTP] Verification code for {email}: {code}")
-    await try_send_email(to=email, subject="Your Distro Logistics verification code",
-                         html=otp_email_html(code, name))
+    delivered = await try_send_email(
+        to=email, subject="Your Distro Logistics verification code", html=otp_email_html(code, name),
+    )
+    if not delivered:
+        await db.email_otps.update_one({"email": email}, {"$set": {
+            "code_hash": hash_otp(gen_otp()), "attempts": 5, "delivery_status": "failed",
+        }})
+        log.error("Verification OTP delivery failed for %s", email)
+        return False
+    await db.email_otps.update_one({"email": email}, {"$set": {"delivery_status": "sent"}})
+    return bool(delivered)
 
 
 @api.post("/auth/register")
@@ -1707,8 +1730,8 @@ async def register(body: RegisterIn, request: Request):
                 },
             }
         await db.terms_acceptances.insert_one(acceptance)
-    await issue_otp(email, body.name)
-    return {"verification_required": True, "email": email}
+    email_sent = bool(await issue_otp(email, body.name))
+    return {"verification_required": True, "email": email, "email_sent": email_sent}
 
 
 @api.post("/auth/verify-otp")
@@ -1758,7 +1781,8 @@ async def resend_otp(body: ResendIn):
     if rec and rec.get("last_sent"):
         if (datetime.now(timezone.utc) - datetime.fromisoformat(rec["last_sent"])).total_seconds() < 45:
             raise HTTPException(429, "Please wait a moment before requesting another code.")
-    await issue_otp(email, user.get("name", ""))
+    if not await issue_otp(email, user.get("name", "")):
+        raise HTTPException(503, "Verification email could not be sent. Please try again later.")
     return {"sent": True, "email": email}
 
 
@@ -1782,8 +1806,9 @@ async def login(body: LoginIn, request: Request):
         await login_throttle.record_failure(db, network, throttle_email)
         raise HTTPException(401, "Invalid email or password")
     await login_throttle.record_success(db, network, throttle_email)
-    if user.get("email_verified") is False:
-        await issue_otp(user["email"], user.get("name", ""))
+    if user.get("email_verified") is not True:
+        if not await issue_otp(user["email"], user.get("name", "")):
+            raise HTTPException(503, "Verification email could not be sent. Please try again later.")
         raise HTTPException(403, "EMAIL_NOT_VERIFIED")
     if user.get("role") == "retailer" and user.get("active") is False:
         raise HTTPException(403, "Store staff account is inactive.")
@@ -1816,6 +1841,8 @@ async def staff_first_password(body: StaffFirstPasswordIn):
     })
     if not user or not verify_password(body.temporary_password, user.get("password_hash", "")):
         raise HTTPException(401, "Invalid invitation credentials.")
+    if user.get("email_verified") is not True:
+        raise HTTPException(403, "EMAIL_NOT_VERIFIED")
     if user["role"] == "supplier" and (
         user.get("active") is False or not user.get("assigned_branch_id")
     ):
@@ -2140,7 +2167,7 @@ async def create_supplier_staff(
         "operational_permissions": body.resolved_permissions(),
         "permissions": body.permissions or {},
         "phone": body.phone, "active": body.active,
-        "must_change_password": True, "email_verified": True, "status": "active",
+        "must_change_password": True, "email_verified": False, "status": "active",
         "created_at": now_iso(),
     }
     await db.users.insert_one(dict(staff))
@@ -4266,9 +4293,13 @@ async def _post_whatsapp_alert(payload: dict) -> None:
 
 
 def schedule_whatsapp_alert(order: dict, store_user: dict, supplier: Optional[dict]) -> None:
-    """Fire-and-forget: never delays or fails order creation."""
+    """Best-effort notification; it never changes the stored order's success state."""
     phone = (supplier or {}).get("phone")
-    if not os.environ.get("WHATSAPP_NOTIFIER_URL") or not phone:
+    if not os.environ.get("WHATSAPP_NOTIFIER_URL"):
+        logging.getLogger(__name__).warning("WhatsApp alert skipped: WHATSAPP_NOTIFIER_URL is not configured")
+        return
+    if not phone:
+        logging.getLogger(__name__).info("WhatsApp alert skipped for order %s: supplier phone is missing", order.get("id"))
         return
     payload = {
         "order": {"id": order["id"], "totalAmount": order["total"]},
@@ -4278,7 +4309,7 @@ def schedule_whatsapp_alert(order: dict, store_user: dict, supplier: Optional[di
     try:
         asyncio.get_running_loop().create_task(_post_whatsapp_alert(payload))
     except RuntimeError:
-        pass
+        logging.getLogger(__name__).exception("Could not schedule WhatsApp alert for order %s", order.get("id"))
 
 
 @api.post("/orders")
@@ -5251,7 +5282,7 @@ async def create_store_staff(body: StoreStaffIn, user: dict = Depends(require_ro
         "address": branch.get("address") or "", "phone": branch.get("phone") or owner.get("phone", ""),
         "identification_number": owner.get("identification_number", ""),
         "establishment_type": owner.get("establishment_type", ""),
-        "status": "active", "active": True, "email_verified": True,
+        "status": "active", "active": True, "email_verified": False,
         "must_change_password": True, "created_at": now_iso(),
     }
     await db.users.insert_one(member)
@@ -8333,9 +8364,11 @@ async def update_order_status(oid: str, body: StatusUpdate, user: dict = Depends
     return updated
 
 
-async def _mark_order_bank_paid(order: dict, reference: str, source: str) -> None:
+async def _mark_order_bank_paid(order: dict, reference: str, source: str,
+                               actor: Optional[dict] = None) -> None:
     if order.get("external_order"):
         raise HTTPException(409, "External orders cannot be auto-paid.")
+    bank_verified = source == "bank-webhook"
     total = moneylib.as_json(moneylib.q(order.get("total", 0) or 0))
     ref = str(reference or order.get("payment_reference") or "").strip()
     entry_id = f"{source}-{order['id']}"
@@ -8346,10 +8379,11 @@ async def _mark_order_bank_paid(order: dict, reference: str, source: str) -> Non
             "amount": total,
             "method": "bank_transfer",
             "reference": ref,
-            "note": "Bank transfer confirmed",
-            "recorded_by": "system",
+            "note": "Confirmed by signed bank webhook" if bank_verified else "Manually confirmed by supplier",
+            "recorded_by": "bank_webhook" if bank_verified else (actor or {}).get("id", "supplier_manual"),
             "recorded_at": now_iso(),
-            "automatic": True,
+            "automatic": bank_verified,
+            "verification_source": "bank_webhook" if bank_verified else "supplier_manual",
         })
     await db.orders.update_one({"id": order["id"]}, {"$set": {
         "amount_paid": total,
@@ -8358,6 +8392,7 @@ async def _mark_order_bank_paid(order: dict, reference: str, source: str) -> Non
         "totalAmount": total,
         "balance": 0.0,
         "payment_state": "paid",
+        "payment_confirmation_source": "bank_webhook" if bank_verified else "supplier_manual",
         "payment_entries": entries,
         "updated_at": now_iso(),
     }})
@@ -8366,14 +8401,19 @@ async def _mark_order_bank_paid(order: dict, reference: str, source: str) -> Non
         await apply_order_status(latest, "Pending")
         latest = await db.orders.find_one({"id": order["id"]}, {"_id": 0})
     if latest:
+        confirmation_message = (
+            f"შეკვეთის №{latest['order_no']} გადახდა ბანკის webhook-ით დადასტურდა."
+            if bank_verified else
+            f"მიმწოდებელმა ხელით დაადასტურა შეკვეთის №{latest['order_no']} საბანკო გადარიცხვა."
+        )
         await notify(
             latest["retailer_id"],
-            f"შეკვეთის №{latest['order_no']} საბანკო გადარიცხვა დადასტურდა.",
+            confirmation_message,
             "payment", order_id=latest["id"],
         )
         await notify(
             latest["supplier_id"],
-            f"შეკვეთის №{latest['order_no']} საბანკო გადარიცხვა დადასტურდა.",
+            confirmation_message,
             "payment", order_id=latest["id"],
         )
 
@@ -8391,9 +8431,10 @@ async def confirm_order_bank_transfer(oid: str, user: dict = Depends(require_rol
     if order.get("payment_method") != "bank_transfer":
         raise HTTPException(409, "Only bank transfer orders can be confirmed.")
     if order_payment_fields(order)["paymentStatus"] == "PAID":
-        return {"ok": True, "already_paid": True}
-    await _mark_order_bank_paid(order, order.get("payment_reference", ""), "supplier-confirm")
-    return {"ok": True}
+        return {"ok": True, "already_paid": True,
+                "verification_source": order.get("payment_confirmation_source", "legacy_manual")}
+    await _mark_order_bank_paid(order, order.get("payment_reference", ""), "supplier-confirm", actor=user)
+    return {"ok": True, "verification_source": "supplier_manual", "bank_verified": False}
 
 
 async def _supplier_orders_for_bulk(user: dict, order_ids: List[str]) -> List[dict]:
@@ -11125,6 +11166,20 @@ def invoice_payment_link(invoice_id: str) -> str:
     return f"{base}{separator}invoice_id={invoice_id}"
 
 
+async def _send_invoice_email_notice(invoice_id: str, to: str, subject: str,
+                                    html: str, kind: str) -> bool:
+    sent = await try_send_email(to=to, subject=subject, html=html)
+    attempted_at = now_iso()
+    fields = {
+        f"{kind}_email_status": "sent" if sent else "failed",
+        f"{kind}_email_attempted_at": attempted_at,
+    }
+    if sent:
+        fields[f"{kind}_email_sent_at"] = attempted_at
+    await db.invoices.update_one({"id": invoice_id}, {"$set": fields})
+    return sent
+
+
 async def do_generate_invoices(period=None):
     settings = await get_settings()
     issuer = {k: settings.get(k, ISSUER_DEFAULTS[k]) for k in ISSUER_DEFAULTS}
@@ -11214,6 +11269,7 @@ async def do_generate_invoices(period=None):
                "payment_link": invoice_payment_link(iid), "payment_reference": iid,
                "payment_reference_normalized": iid.casefold(),
                "due_date": due_dt.isoformat(), "due_label": _fmt(due_dt),
+               "invoice_email_status": "pending" if sup.get("email") else "no_recipient",
                **issuer, "created_at": now_iso()}
         await db.invoices.insert_one(_encrypt_sensitive_fields(inv))
         await db.orders.update_many({"id": {"$in": [o["id"] for o in orders]}}, {"$set": {"invoice_id": iid}})
@@ -11234,8 +11290,10 @@ async def do_generate_invoices(period=None):
             "billing", invoice_id=iid,
         )
         if sup.get("email"):
-            email_jobs.append(try_send_email(to=sup["email"], subject=f"Your Distro Logistics commission invoice {inv['invoice_no']}",
-                                             html=invoice_email_html(inv)))
+            email_jobs.append(_send_invoice_email_notice(
+                iid, sup["email"], f"Your Distro Logistics commission invoice {inv['invoice_no']}",
+                invoice_email_html(inv), "invoice",
+            ))
         created.append(inv["invoice_no"])
     await _gather_limited(email_jobs)
     return created
@@ -11266,32 +11324,40 @@ async def do_billing_check():
         if status not in {"pending", "overdue"}:
             continue
         sup = None
-        if not inv.get("card_reminder_sent"):
+        if not inv.get("payment_method_reminder_sent"):
             sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
-            if sup and not _user_cards(sup):
+            if sup:
                 await notify(
                     inv["supplier_id"],
-                    f"ინვოისის №{inv['invoice_no']} გადასახდელად პარამეტრებში დაამატეთ საბანკო ბარათი, "
-                    "შემდეგ გახსენით ინვოისი და თავად დაადასტურეთ გადახდა.",
+                    f"ინვოისი №{inv['invoice_no']} გადასახდელია. გახსენით ინვოისი და აირჩიეთ ხელმისაწვდომი "
+                    "ბანკის checkout ან გამოიყენეთ ინვოისში მოცემული გადარიცხვის ინსტრუქცია. "
+                    "გადახდა უნდა დაიწყოთ და დაადასტუროთ თავად.",
                     "billing", invoice_id=inv["id"],
-                    notification_id=f"invoice-card-reminder-{inv['id']}",
+                    notification_id=f"invoice-payment-method-reminder-{inv['id']}",
                 )
-                await db.invoices.update_one({"id": inv["id"]}, {"$set": {"card_reminder_sent": True}})
+                await db.invoices.update_one({"id": inv["id"]}, {"$set": {"payment_method_reminder_sent": True}})
         if status == "overdue":
             if inv.get("reminded_on") == today:
                 continue
             if sup is None:
                 sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
+            email_status = "no_recipient"
             if sup and sup.get("email"):
                 email_invoice = _decrypt_sensitive_fields(inv)
-                await try_send_email(to=sup["email"], subject=f"Overdue: commission invoice {inv['invoice_no']}",
-                                     html=reminder_email_html(email_invoice))
-            await db.invoices.update_one({"id": inv["id"]}, {"$set": {"reminded_on": today}})
+                email_sent = await _send_invoice_email_notice(
+                    inv["id"], sup["email"], f"Overdue: commission invoice {inv['invoice_no']}",
+                    reminder_email_html(email_invoice), "overdue_reminder",
+                )
+                email_status = "sent" if email_sent else "failed"
             await notify(
                 inv["supplier_id"],
                 f"ინვოისი №{inv['invoice_no']} ვადაგადაცილებულია. გადახდამდე ახალი შეკვეთების მიღება შეიძლება შეჩერდეს.",
                 "billing", invoice_id=inv["id"],
             )
+            await db.invoices.update_one({"id": inv["id"]}, {"$set": {
+                "reminded_on": today,
+                "overdue_reminder_email_status": email_status,
+            }})
             reminded.append(inv["invoice_no"])
         elif status == "pending" and not inv.get("due_soon_reminded"):
             try:
@@ -11302,16 +11368,23 @@ async def do_billing_check():
                 continue
             if sup is None:
                 sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
+            email_status = "no_recipient"
             if sup and sup.get("email"):
                 email_invoice = _decrypt_sensitive_fields(inv)
-                await try_send_email(to=sup["email"], subject=f"Payment due soon: invoice {inv['invoice_no']}",
-                                     html=invoice_email_html(email_invoice))
-            await db.invoices.update_one({"id": inv["id"]}, {"$set": {"due_soon_reminded": True}})
+                email_sent = await _send_invoice_email_notice(
+                    inv["id"], sup["email"], f"Payment due soon: invoice {inv['invoice_no']}",
+                    invoice_email_html(email_invoice), "due_soon_reminder",
+                )
+                email_status = "sent" if email_sent else "failed"
             await notify(
                 inv["supplier_id"],
                 f"ინვოისის №{inv['invoice_no']} გადახდის ვადა უახლოვდება: {inv['due_label']} (₾{inv['amount']:.2f}).",
                 "billing", invoice_id=inv["id"],
             )
+            await db.invoices.update_one({"id": inv["id"]}, {"$set": {
+                "due_soon_reminded": True,
+                "due_soon_reminder_email_status": email_status,
+            }})
             reminded.append(inv["invoice_no"])
     all_sups = await db.users.find({"role": "supplier"}, {"_id": 0, "id": 1}).to_list(1000)
     for sup in all_sups:
@@ -12145,96 +12218,36 @@ async def cron_billing_check(background: BackgroundTasks, authorization: Optiona
     return {"accepted": True}
 
 
-# ---------- saved payment cards & checkout methods ----------
-class CardIn(BaseModel):
-    number: str
-    exp: str
-    cvc: str
-    name: Optional[str] = ""
-
-
-MAX_PAYMENT_CARDS = 10
-
-
-def _user_cards(u: dict) -> list:
-    """Saved cards; a legacy single card on the user document is exposed as one entry."""
-    cards = u.get("payment_cards")
-    if isinstance(cards, list):
-        return [{key: value for key, value in card.items() if key != "token"} for card in cards]
-    if u.get("card_verified") and u.get("card_last4"):
-        return [{"id": "legacy", "brand": u.get("card_brand", "card"), "last4": u.get("card_last4", ""),
-                 "exp": u.get("card_expiry", ""), "name": u.get("card_name", ""),
-                 "sim_status": u.get("card_sim_status", "ok")}]
-    return []
-
-
-def _card_view(c: dict) -> dict:
-    return {"id": c["id"], "brand": c.get("brand", "card"), "last4": c.get("last4", ""),
-            "exp": c.get("exp", ""), "name": c.get("name", ""), "verified": True}
-
-
-def _card_public(u: dict):
-    cards = _user_cards(u)
-    return _card_view(cards[0]) if cards else None
-
-
-async def _save_cards(user_id: str, cards: list) -> None:
-    cards = [{key: value for key, value in card.items() if key != "token"} for card in cards]
-    first = cards[0] if cards else None
-    await db.users.update_one({"id": user_id}, {"$set": _encrypt_sensitive_fields({
-        "payment_cards": cards,
-        "card_verified": bool(first),
-        "card_token": "",
-        "card_brand": first.get("brand", "") if first else "",
-        "card_last4": first.get("last4", "") if first else "",
-        "card_expiry": first.get("exp", "") if first else "",
-        "card_name": first.get("name", "") if first else "",
-        "card_sim_status": first.get("sim_status", "") if first else "",
-    })})
+# ---------- saved payment cards ----------
+async def _clear_saved_card_metadata(user_id: str) -> None:
+    await db.users.update_one({"id": user_id}, {"$unset": {
+        "payment_cards": "", "card_token": "", "card_verified": "", "card_brand": "",
+        "card_last4": "", "card_expiry": "", "card_name": "", "card_sim_status": "",
+    }})
 
 
 @api.post("/payments/cards")
-async def add_card(body: CardIn, user: dict = Depends(get_current_user)):
-    cards = list(_user_cards(user))
-    if len(cards) >= MAX_PAYMENT_CARDS:
-        raise HTTPException(400, f"You can save up to {MAX_PAYMENT_CARDS} cards.")
-    try:
-        info = validate_card(body.number, body.exp, body.cvc)
-    except CardError as e:
-        raise HTTPException(400, str(e))
-    if any(c.get("last4") == info["last4"] and c.get("exp") == info["exp"] and c.get("brand") == info["brand"] for c in cards):
-        raise HTTPException(409, "This card is already saved.")
-    try:
-        simulate_hold(info["sim_status"], 1.0)  # 1 GEL validation hold, released immediately
-    except CardError as e:
-        raise HTTPException(402, f"Card validation failed: {e}")
-    card = {"id": gen_token()[:16], "brand": info["brand"], "last4": info["last4"], "exp": info["exp"],
-            "name": body.name or user.get("card_name", ""),
-            "sim_status": info["sim_status"], "created_at": now_iso()}
-    cards.append(card)
-    await _save_cards(user["id"], cards)
-    return {"card": _card_view(card), "cards": [_card_view(c) for c in cards]}
+async def add_card(user: dict = Depends(get_current_user)):
+    raise HTTPException(503, {
+        "code": "CARD_ON_FILE_UNAVAILABLE",
+        "message": "Saved-card validation is unavailable. Use a bank-hosted checkout instead.",
+    })
 
 
 @api.get("/payments/cards")
 async def get_card(user: dict = Depends(get_current_user)):
-    cards = _user_cards(user)
-    return {"card": _card_view(cards[0]) if cards else None, "cards": [_card_view(c) for c in cards]}
+    return {"card": None, "cards": [], "available": False}
 
 
 @api.delete("/payments/cards/{card_id}")
 async def delete_card_by_id(card_id: str, user: dict = Depends(get_current_user)):
-    cards = _user_cards(user)
-    remaining = [c for c in cards if c["id"] != card_id]
-    if len(remaining) == len(cards):
-        raise HTTPException(404, "Card not found.")
-    await _save_cards(user["id"], remaining)
-    return {"ok": True, "cards": [_card_view(c) for c in remaining]}
+    await _clear_saved_card_metadata(user["id"])
+    return {"ok": True, "cards": []}
 
 
 @api.delete("/payments/cards")
 async def delete_card(user: dict = Depends(get_current_user)):
-    await _save_cards(user["id"], [])
+    await _clear_saved_card_metadata(user["id"])
     return {"ok": True}
 
 
@@ -12382,15 +12395,15 @@ async def ensure_startup_indexes():
     await ensure_performance_indexes()
 
 
-async def remove_plaintext_card_tokens():
-    await db.users.update_many({"card_token": {"$exists": True}}, {"$unset": {"card_token": ""}})
-    users = db.users.find(
-        {"payment_cards.token": {"$exists": True}}, {"_id": 1, "payment_cards": 1},
+async def clear_simulated_payment_cards():
+    fields = (
+        "payment_cards", "card_token", "card_verified", "card_brand", "card_last4",
+        "card_expiry", "card_name", "card_sim_status",
     )
-    async for user in users:
-        cards = [{key: value for key, value in card.items() if key != "token"}
-                 for card in user.get("payment_cards", []) if isinstance(card, dict)]
-        await db.users.update_one({"_id": user["_id"]}, {"$set": {"payment_cards": cards}})
+    query = {"$or": [{field: {"$exists": True}} for field in fields]}
+    result = await db.users.update_many(query, {"$unset": {field: "" for field in fields}})
+    if result.modified_count:
+        logger.warning("Removed simulated saved-card metadata from %d user accounts", result.modified_count)
 
 
 async def migrate_sensitive_fields():
@@ -12419,12 +12432,8 @@ async def migrate_sensitive_fields():
         await flush()
 
     await migrate(
-        "users", {"$or": [{"iban": {"$exists": True}}, {"bank_accounts": {"$exists": True}},
-                           {"card_last4": {"$exists": True}}, {"card_expiry": {"$exists": True}},
-                           {"payment_cards": {"$exists": True}}]},
-        {"_id": 1, "iban": 1, "bank_accounts": 1, "card_last4": 1, "card_expiry": 1,
-         "payment_cards": 1},
-        ("iban", "bank_accounts", "card_last4", "card_expiry", "payment_cards"),
+        "users", {"$or": [{"iban": {"$exists": True}}, {"bank_accounts": {"$exists": True}}]},
+        {"_id": 1, "iban": 1, "bank_accounts": 1}, ("iban", "bank_accounts"),
     )
     await migrate(
         "orders", {"$or": [{"bank_account_snapshot": {"$exists": True}},
@@ -12458,10 +12467,6 @@ async def run_background_startup():
             await fn()
         except Exception:
             logger.exception("Background startup step failed: %s", label)
-
-    async def verified_backfill():
-        # existing/seeded accounts are treated as already verified
-        await db.users.update_many({"email_verified": {"$exists": False}}, {"$set": {"email_verified": True}})
 
     async def seed_categories():
         existing = {c["name"] async for c in db.categories.find({}, {"_id": 0, "name": 1})}
@@ -12503,8 +12508,6 @@ async def run_background_startup():
         step(lambda: migrate_store_finance(db), "store finance"),
         step(lambda: migrate_store_branches(db), "store branches"),
         step(lambda: migrate_supplier_warehouses(db), "supplier warehouses"),
-        step(remove_plaintext_card_tokens, "plaintext card token cleanup"),
-        step(verified_backfill, "email_verified"),
         step(seed_categories, "categories"),
         step(get_settings, "settings"),
         step(_recover_broadcasts, "broadcast recovery"),
@@ -12538,14 +12541,15 @@ async def startup():
     safeguards.validate_production_environment(os.environ)
     await wait_for_database()
     await migrate_sensitive_fields()
-    await remove_plaintext_card_tokens()
+    await clear_simulated_payment_cards()
     await db.invoices.create_index("payment_reference_normalized", unique=True, sparse=True)
     await db.invoice_bank_transactions.create_index("transaction_id", unique=True)
     await db.users.create_index("email", unique=True)
-    try:
-        await purge_demo_accounts(db)
-    except Exception:
-        logger.exception("Could not purge demo accounts")
+    if os.environ.get("PURGE_LEGACY_DEMO_ACCOUNTS", "").strip().lower() in {"1", "true", "yes"}:
+        try:
+            await purge_demo_accounts(db)
+        except Exception:
+            logger.exception("Could not purge demo accounts")
     try:
         admin_result = await ensure_admin_account(db, hash_password, verify_password)
         if admin_result in ("created", "updated"):
