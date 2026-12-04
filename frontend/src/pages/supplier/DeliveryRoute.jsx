@@ -4,9 +4,12 @@ import L from "leaflet";
 import { api, formatApiError } from "@/lib/api";
 import { useI18n } from "@/context/I18nContext";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import GoogleTrafficMap from "@/components/GoogleTrafficMap";
 import { isGoogleMapsConfigured, loadGoogleMapsApi, optimizeTrafficRoute } from "@/lib/googleMaps";
-import { googleNavigationUrl, launchYandexNavigation } from "@/lib/navigation";
+import {
+  googleFullRouteSegments, googleNavigationUrl, launchYandexNavigation, yandexFullRouteSegments,
+} from "@/lib/navigation";
 import { toast } from "sonner";
 import {
   ArrowDown, ArrowUp, CalendarClock, Clock3, Copy, LocateFixed, MapPin, Navigation, Phone, Route as RouteIcon,
@@ -89,6 +92,7 @@ export default function DeliveryRoute() {
   const [assignmentLoading, setAssignmentLoading] = useState(false);
   const [reordering, setReordering] = useState(false);
   const [shareUrl, setShareUrl] = useState("");
+  const [navigationPlan, setNavigationPlan] = useState(null);
   const assignmentDate = scheduledAt.slice(0, 10);
   const eligibleDrivers = drivers.filter((driver) => driver.active !== false
     && (driver.working_days || DEFAULT_WORKING_DAYS).includes(isoWeekday(assignmentDate)));
@@ -185,6 +189,27 @@ export default function DeliveryRoute() {
   const formatDistance = (meters) => `${(meters / 1000).toLocaleString(lang === "ka" ? "ka-GE" : lang, {
     maximumFractionDigits: 1,
   })} ${t("route.kilometers")}`;
+  const openFullRoute = (provider) => {
+    const stops = route?.stops || [];
+    const hasMissingCoordinates = stops.some((stop) => (
+      stop.lat == null || stop.lon == null || String(stop.lat).trim() === "" || String(stop.lon).trim() === ""
+      || !Number.isFinite(Number(stop.lat)) || !Number.isFinite(Number(stop.lon))
+    ));
+    if (!stops.length || hasMissingCoordinates) {
+      toast.error(t("route.navigationMissingCoordinates"));
+      return;
+    }
+
+    const segments = provider === "google"
+      ? googleFullRouteSegments(stops)
+      : yandexFullRouteSegments(stops);
+    if (segments.length === 1) {
+      if (provider === "google") window.open(segments[0].url, "_blank", "noopener,noreferrer");
+      else launchYandexNavigation(segments[0].stops[0].lat, segments[0].stops[0].lon);
+      return;
+    }
+    setNavigationPlan({ provider, segments });
+  };
   const assignRoute = async (event) => {
     event.preventDefault();
     if (!route?.id) return;
@@ -574,6 +599,14 @@ export default function DeliveryRoute() {
                 <span className="inline-flex items-center gap-2"><span className="inline-block h-3 w-3 rounded-full bg-info" />{t("route.startPoint")}</span>
                 <span className="inline-flex items-center gap-2"><span className="inline-block h-3 w-3 rounded-full bg-processing" />{t("route.deliveryStop")}</span>
               </div>
+              {route.stops.length > 0 && route.status !== "completed" && <div className="grid gap-2 px-2 pb-2 sm:grid-cols-2" data-testid="full-route-navigation">
+                <Button type="button" onClick={() => openFullRoute("google")} data-testid="open-full-route-google">
+                  <MapIcon className="mr-2 h-4 w-4" />{t("route.openFullGoogle")}
+                </Button>
+                <Button type="button" variant="outline" onClick={() => openFullRoute("yandex")} data-testid="open-full-route-yandex">
+                  <Navigation className="mr-2 h-4 w-4 text-processing" />{t("route.openFullYandex")}
+                </Button>
+              </div>}
             </section>
 
             <section className="rounded-xl border border-border bg-card p-5 sm:p-6" data-testid="optimized-stop-list">
@@ -754,6 +787,41 @@ export default function DeliveryRoute() {
           <p className="mt-2 max-w-lg text-sm leading-relaxed text-muted-foreground">{error || t("route.emptyDescription")}</p>
         </div>
       )}
+      <Dialog open={Boolean(navigationPlan)} onOpenChange={(open) => !open && setNavigationPlan(null)}>
+        <DialogContent className="bg-card sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("route.navigationSegmentsTitle")}</DialogTitle>
+            <DialogDescription>
+              {navigationPlan?.provider === "google" ? t("route.googleSegmentsHint") : t("route.yandexSegmentsHint")}
+            </DialogDescription>
+          </DialogHeader>
+          <ol className="max-h-[55vh] space-y-2 overflow-y-auto pr-1">
+            {(navigationPlan?.segments || []).map((segment, index) => (
+              <li key={`${navigationPlan.provider}-${index}`} className="flex flex-col gap-2 rounded-lg border border-border bg-secondary/30 p-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-foreground">
+                    {t("route.navigationSegment").replace("{current}", String(index + 1)).replace("{total}", String(navigationPlan.segments.length))}
+                  </p>
+                  <p className="mt-1 break-words text-xs text-muted-foreground">
+                    {segment.stops.map((stop) => `${stop.sequence}. ${stop.order_no} · ${stop.retailer_name}`).join(" → ")}
+                  </p>
+                </div>
+                {navigationPlan?.provider === "google" ? (
+                  <Button asChild size="sm" className="shrink-0">
+                    <a href={segment.url} target="_blank" rel="noopener noreferrer" data-testid={`open-route-segment-${index + 1}`}>
+                      <MapIcon className="mr-1.5 h-4 w-4" />{t("route.openSegment")}
+                    </a>
+                  </Button>
+                ) : (
+                  <Button type="button" size="sm" className="shrink-0" onClick={() => launchYandexNavigation(segment.stops[0].lat, segment.stops[0].lon)} data-testid={`open-route-segment-${index + 1}`}>
+                    <Navigation className="mr-1.5 h-4 w-4" />{t("route.openStop")}
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ol>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
