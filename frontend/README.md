@@ -83,23 +83,30 @@ must verify delivery with the provider. Email and reminders for invoices created
 are blocked because their delivery history may be incomplete.
 
 The current implementation does not support invoice generation on standalone MongoDB. Distributor
-commission rate changes and their audit entry require a MongoDB transaction using the main database.
-If `MONGO_AUDIT_URL` configures a separate audit client, those rate changes are blocked rather than
-performed without an atomic audit. Since production requires `MONGO_AUDIT_URL`, distributor rate
-changes are currently unavailable in production until a secure cross-client audit design is
-implemented. A transaction commit can have an uncertain outcome after a connection failure;
-refresh the rate and audit log before retrying. Do not deploy these financial changes until the
-remaining limitations are addressed and real email delivery has been verified.
+commission rate changes and their audit entry require a MongoDB transaction. If `MONGO_AUDIT_URL`
+configures a separate audit database, both connections must identify the same replica set and member
+hosts; the main MongoDB identity must also have permission to insert into that audit collection.
+Grant it only the required audit access. Different replica sets, sharded deployments without a
+verifiable replica-set identity, unavailable audit connections, or insufficient permissions block
+the change with an error; no unaudited rate change is committed. A transaction commit can have an
+uncertain outcome after a connection failure; refresh the rate and audit log before retrying.
+Do not deploy these financial changes until the remaining limitations are addressed and real email
+delivery has been verified.
 New commission invoices store lines separately in `invoice_line_items`. Administrators and the
 owning distributor can read `GET /api/invoices/{id}/lines?limit=100&skip=0`, which returns
 `items`, `total`, `limit` and `skip` (limit 1–200). Legacy invoices with embedded lines remain
 readable through the same endpoint. Invoice headers returned by the invoice list do not include
 `line_items`, including for legacy invoices; clients needing details must use the paginated endpoint.
-Invoice order scans use a batched cursor, but generation still retains eligible orders, credits
-and lines in memory and PDF/email rendering loads all lines; large invoices are not yet supported.
-There is no enforced invoice-size or concurrent-render limit and no verified safe maximum. Do not
-generate or render large invoices in production: these operations can exhaust server memory.
-The paginated lines endpoint does not make invoice generation, PDF rendering, or email bounded.
+Invoice generation rejects with HTTP 413 before writing an invoice if there are more than 500
+eligible orders or 500 pending credits, if their combined BSON source documents exceed 8 MiB,
+or if the resulting invoice exceeds 500 lines or 1 MiB of BSON line details. Commission-invoice
+PDFs and full invoice emails also reject invoices above the 500-line or 1 MiB line-detail limit;
+the paginated lines endpoint remains available. Legacy embedded invoices are fetched as a single
+MongoDB document before their rendering limit is checked. These are per-invoice bounds, not a
+guarantee under arbitrary concurrent requests or unusually large non-line fields; production
+capacity and request concurrency still require monitoring and limits.
+During bulk generation, invoices committed before a later supplier hits a limit remain committed;
+the request reports an error and must not be blindly retried without checking existing invoices.
 When a bank checkout request times out, stock is retained and the backend attempts to store a
 checkout reconciliation record. Database failures return an error with the checkout reference. If
 the record exists but order storage fails, its `orders_state` remains `pending`; replaying the

@@ -373,6 +373,16 @@ def test_commission_audit_transaction_and_failed_audit_rollback():
                 assert unchanged["platform_commission_history"] == supplier["platform_commission_history"]
                 assert await database.financial_audit_logs.count_documents({"entity_id": supplier_id}) == 2 + successful
                 assert await audit_database.financial_audit_logs.count_documents({}) == 0
+                await audit_database.command({"collMod": "financial_audit_logs", "validator": {}})
+                applied = await http.put(path, headers=headers, json=body)
+                assert applied.status_code == 200
+                changed = await database.users.find_one({"id": supplier_id})
+                assert changed["platform_commission_rate"] == 5
+                assert len(changed["platform_commission_history"]) == len(supplier["platform_commission_history"]) + 1
+                audit = await audit_database.financial_audit_logs.find_one({"entity_id": supplier_id})
+                assert audit["before"]["rate"] == supplier["platform_commission_rate"]
+                assert audit["after"]["rate"] == 5
+                assert await database.financial_audit_logs.count_documents({"entity_id": supplier_id}) == 2 + successful
         finally:
             try:
                 for name in collections:
@@ -384,5 +394,122 @@ def test_commission_audit_transaction_and_failed_audit_rollback():
                 server.db, server.client, server.audit_db = previous_db, previous_client, previous_audit_db
                 test_client.close()
                 test_audit_client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(
+    os.environ.get("FINANCE_REAL_MONGO_TESTS") != "1",
+    reason="Requires explicit opt-in to a real MongoDB replica set.",
+)
+def test_invoice_size_guards_leave_database_unchanged():
+    async def run():
+        previous_db, previous_client = server.db, server.client
+        options = server.safeguards.mongo_client_options(server.mongo_url, os.environ)
+        options["socketTimeoutMS"] = 180000
+        options["compressors"] = "zlib"
+        test_client = server.AsyncIOMotorClient(server.mongo_url, **options)
+        database = test_client[f"fg_{uuid.uuid4().hex}"]
+        collections = ("users", "settings", "orders", "invoices", "commission_ledger", "invoice_line_items")
+        try:
+            for name in collections:
+                await database.create_collection(name)
+            server.db, server.client = database, test_client
+            supplier_id = uuid.uuid4().hex
+            supplier = {"id": supplier_id, "role": "supplier", "business_name": "Integration supplier"}
+            await database.users.insert_one(supplier)
+            await database.settings.insert_one({
+                "id": "platform", "fee_type": "percent", "fee_value": 3,
+                "fee_payer": "supplier", "issuer_confirmed": True,
+                "issuer_name": "Integration issuer", "issuer_tax_id": "integration-test",
+                "issuer_iban": "GE01ZZ0000000000000000",
+            })
+            await database.orders.insert_many([{
+                "id": uuid.uuid4().hex, "order_no": f"ORD-{index}", "supplier_id": supplier_id,
+                "status": "Delivered", "total": 100, "service_fee": 3, "items": [],
+                "delivered_at": datetime.now(timezone.utc).isoformat(),
+            } for index in range(server.MAX_INVOICE_LINES + 1)])
+            with pytest.raises(server.HTTPException) as error:
+                await server.do_generate_invoices(supplier_id=supplier_id)
+            assert error.value.status_code == 413
+            assert await database.orders.count_documents({"invoice_id": {"$exists": True}}) == 0
+            assert await database.invoices.count_documents({}) == 0
+            assert await database.commission_ledger.count_documents({}) == 0
+
+            await database.orders.delete_many({})
+            await database.orders.insert_one({
+                "id": uuid.uuid4().hex, "order_no": "ORD-LARGE", "supplier_id": supplier_id,
+                "status": "Delivered", "total": 100, "service_fee": 3, "items": [],
+                "notes": "x" * server.MAX_INVOICE_SOURCE_BYTES,
+            })
+            with pytest.raises(server.HTTPException) as error:
+                await server.do_generate_invoices(supplier_id=supplier_id)
+            assert error.value.status_code == 413
+            assert await database.orders.count_documents({"invoice_id": {"$exists": True}}) == 0
+            assert await database.invoices.count_documents({}) == 0
+
+            await database.orders.delete_many({})
+            await database.orders.insert_one({
+                "id": uuid.uuid4().hex, "order_no": "ORD-CREDIT-LIMIT", "supplier_id": supplier_id,
+                "status": "Delivered", "total": 100, "service_fee": 3, "items": [],
+            })
+            await database.commission_ledger.insert_many([{
+                "id": uuid.uuid4().hex, "supplier_id": supplier_id, "type": "credit",
+                "settlement_status": "pending", "remaining_amount": 1,
+                "available_period": "2020-01", "created_at": f"2020-01-01T00:00:00.{index:06d}Z",
+            } for index in range(server.MAX_INVOICE_LINES + 1)])
+            with pytest.raises(server.HTTPException) as error:
+                await server.do_generate_invoices(supplier_id=supplier_id)
+            assert error.value.status_code == 413
+            assert await database.orders.count_documents({"invoice_id": {"$exists": True}}) == 0
+            assert await database.commission_ledger.count_documents({"settlement_status": "pending"}) == 501
+            assert await database.invoices.count_documents({}) == 0
+
+            server._check_invoice_lines([{"order_no": "ORD"}] * server.MAX_INVOICE_LINES)
+            with pytest.raises(server.HTTPException) as error:
+                server._check_invoice_lines([{"order_no": "ORD"}] * (server.MAX_INVOICE_LINES + 1))
+            assert error.value.status_code == 413
+            empty_line_size = len(server.BSON.encode({"description": ""}))
+            max_line = {"description": "x" * (server.MAX_INVOICE_LINE_BYTES - empty_line_size)}
+            server._check_invoice_lines([max_line])
+            with pytest.raises(server.HTTPException) as error:
+                server._check_invoice_lines([{"description": max_line["description"] + "x"}])
+            assert error.value.status_code == 413
+
+            invoice_id = uuid.uuid4().hex
+            await database.invoices.insert_one({
+                "id": invoice_id, "supplier_id": supplier_id, "line_storage": "separate",
+                "line_item_count": server.MAX_INVOICE_LINES + 1,
+            })
+            with pytest.raises(server.HTTPException) as error:
+                await server.invoice_pdf(invoice_id, user=supplier)
+            assert error.value.status_code == 413
+            await database.invoices.update_one({"id": invoice_id}, {"$set": {"line_item_count": 1}})
+            await database.invoice_line_items.insert_one({
+                "invoice_id": invoice_id, "position": 0, "description": "x" * server.MAX_INVOICE_LINE_BYTES,
+            })
+            with pytest.raises(server.HTTPException) as error:
+                await server.invoice_pdf(invoice_id, user=supplier)
+            assert error.value.status_code == 413
+            page = await server.invoice_lines(invoice_id, limit=1, skip=0, user=supplier)
+            assert len(page["items"]) == 1
+            assert len(page["items"][0]["description"]) == server.MAX_INVOICE_LINE_BYTES
+
+            legacy_id = uuid.uuid4().hex
+            await database.invoices.insert_one({
+                "id": legacy_id, "supplier_id": supplier_id,
+                "line_items": [{"order_no": str(i)} for i in range(server.MAX_INVOICE_LINES + 1)],
+            })
+            with pytest.raises(server.HTTPException) as error:
+                await server.invoice_pdf(legacy_id, user=supplier)
+            assert error.value.status_code == 413
+        finally:
+            try:
+                for name in collections:
+                    await database.drop_collection(name)
+                assert not await database.list_collection_names()
+            finally:
+                server.db, server.client = previous_db, previous_client
+                test_client.close()
 
     asyncio.run(run())

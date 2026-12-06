@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 from decimal import Decimal, ROUND_HALF_UP
 from bson.decimal128 import Decimal128
+from bson import BSON
 from urllib.parse import urlsplit
 import money as moneylib
 from product_media import complete_product_media
@@ -404,7 +405,7 @@ def _decrypt_sensitive_fields(document: dict) -> dict:
 
 async def log_financial_event(action: str, actor: dict, entity: str, entity_id: str,
                               before=None, after=None, status: Optional[str] = None,
-                              session=None, **extra) -> None:
+                              session=None, audit_collection=None, **extra) -> None:
     """Append-only audit record; entries are never updated or deleted by the API."""
     action_lower = action.lower()
     event_status = status or (
@@ -418,10 +419,11 @@ async def log_financial_event(action: str, actor: dict, entity: str, entity_id: 
         "actor_name": (actor or {}).get("business_name") or (actor or {}).get("name", ""),
         "before": before, "after": after, "at": now_iso(), "status": event_status, **extra,
     }
+    target = audit_collection if audit_collection is not None else financial_audit_logs
     if session is None:
-        await financial_audit_logs.insert_one(event)
+        await target.insert_one(event)
     else:
-        await financial_audit_logs.insert_one(event, session=session)
+        await target.insert_one(event, session=session)
 
 
 def bank_account_snapshot(supplier: Optional[dict]) -> dict:
@@ -9608,6 +9610,21 @@ async def delete_admin_user(uid: str, user: dict = Depends(require_role("admin")
         raise HTTPException(404, "მომხმარებელი ვერ მოიძებნა.")
     return {"ok": True}
 
+
+async def _commission_transactional_audit():
+    if audit_db is None:
+        return financial_audit_logs
+    main_info, audit_info = await asyncio.gather(
+        client.admin.command("hello"), audit_db.client.admin.command("hello"),
+    )
+    main_hosts = {str(host).lower() for host in main_info.get("hosts", [])}
+    audit_hosts = {str(host).lower() for host in audit_info.get("hosts", [])}
+    if (not main_info.get("setName") or main_info.get("setName") != audit_info.get("setName")
+            or not main_hosts or main_hosts != audit_hosts):
+        raise HTTPException(503, "Commission changes require the audit database on the same MongoDB replica set.")
+    return safeguards.AppendOnlyCollection(lambda: client[audit_db.name]["financial_audit_logs"])
+
+
 @api.put("/admin/users/{uid}/commission")
 async def set_user_commission(uid: str, body: CommissionIn, user: dict = Depends(require_role("admin"))):
     if body.enabled and (body.customCommissionType != "percent"
@@ -9617,9 +9634,8 @@ async def set_user_commission(uid: str, body: CommissionIn, user: dict = Depends
                          or body.commissionPayer not in (None, "supplier")):
         raise HTTPException(422, "Commission must be a percentage from 0 to 100, paid by the distributor.")
     rate = moneylib.as_json(moneylib.q(body.customCommissionValue)) if body.enabled else None
-    if audit_db is not None:
-        raise HTTPException(503, "Commission rate changes require a transactional audit in the main database.")
     try:
+        audit_collection = await _commission_transactional_audit()
         async with await client.start_session() as session:
             async with session.start_transaction():
                 target = await db.users.find_one(
@@ -9638,6 +9654,7 @@ async def set_user_commission(uid: str, body: CommissionIn, user: dict = Depends
                 await log_financial_event(
                     "supplier_commission_rate_changed", user, "supplier", uid,
                     before={"rate": change["previous_rate"]}, after={"rate": rate}, session=session,
+                    audit_collection=audit_collection,
                 )
     except PyMongoError as error:
         logger.exception("Could not save supplier commission change and audit for %s", uid)
@@ -11429,9 +11446,17 @@ async def _record_commission_accrual(order: dict, invoice_id: str, period: str, 
 
 @asynccontextmanager
 async def _billing_transaction():
-    async with await client.start_session() as session:
-        async with session.start_transaction():
-            yield session
+    try:
+        async with await client.start_session() as session:
+            async with session.start_transaction():
+                yield session
+    except PyMongoError as error:
+        message = str(error).lower()
+        if getattr(error, "code", None) in (20, 303) and (
+            "transaction numbers are only allowed" in message or "transactions are not supported" in message
+        ):
+            raise HTTPException(503, "Invoice generation requires a MongoDB replica set with transactions.") from error
+        raise
 
 
 def order_commission(o):
@@ -11487,13 +11512,42 @@ def invoice_payment_link(invoice_id: str) -> str:
     return f"{base}{separator}invoice_id={invoice_id}"
 
 
+MAX_INVOICE_LINES = 500
+MAX_INVOICE_SOURCE_BYTES = 8 * 1024 * 1024
+MAX_INVOICE_LINE_BYTES = 1024 * 1024
+
+
+def _check_invoice_lines(lines: list) -> None:
+    if not isinstance(lines, list):
+        raise HTTPException(503, "Invoice line items are invalid; contact support.")
+    if len(lines) > MAX_INVOICE_LINES:
+        raise HTTPException(413, f"Invoice exceeds the {MAX_INVOICE_LINES}-line rendering limit.")
+    total_bytes = 0
+    for line in lines:
+        total_bytes += len(BSON.encode(line))
+        if total_bytes > MAX_INVOICE_LINE_BYTES:
+            raise HTTPException(413, "Invoice line details exceed the 1 MiB rendering limit.")
+
+
 async def _invoice_with_line_items(invoice: dict) -> dict:
     if invoice.get("line_storage") != "separate":
+        _check_invoice_lines(invoice.get("line_items", []))
         return invoice
-    lines = await db.invoice_line_items.find(
+    total = invoice.get("line_item_count")
+    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+        raise HTTPException(503, "Invoice line item count is invalid; contact support.")
+    if total > MAX_INVOICE_LINES:
+        raise HTTPException(413, f"Invoice exceeds the {MAX_INVOICE_LINES}-line rendering limit.")
+    lines, total_bytes = [], 0
+    cursor = db.invoice_line_items.find(
         {"invoice_id": invoice["id"]}, {"_id": 0, "invoice_id": 0, "position": 0},
-    ).sort("position", 1).to_list(None)
-    if len(lines) != invoice.get("line_item_count"):
+    ).sort("position", 1).limit(MAX_INVOICE_LINES + 1).batch_size(20)
+    async for line in cursor:
+        total_bytes += len(BSON.encode(line))
+        if len(lines) >= MAX_INVOICE_LINES or total_bytes > MAX_INVOICE_LINE_BYTES:
+            raise HTTPException(413, "Invoice line details exceed the rendering limit.")
+        lines.append(line)
+    if len(lines) != total:
         raise HTTPException(503, "Invoice line items are incomplete; contact support.")
     return {**invoice, "line_items": lines}
 
@@ -11583,7 +11637,6 @@ async def do_generate_invoices(period=None, supplier_id=None):
     issue_dt = now
     due_dt = issue_dt + timedelta(days=5)
     created = []
-    email_jobs = []
     supplier_query = {"role": "supplier"}
     if supplier_id:
         supplier_query["id"] = supplier_id
@@ -11601,17 +11654,27 @@ async def do_generate_invoices(period=None, supplier_id=None):
         order_query = {"supplier_id": sup["id"], "status": "Delivered", "external_order": {"$ne": True}}
         if not supplier_id:
             order_query["delivered_at"] = {"$gte": start.isoformat(), "$lt": nxt.isoformat()}
-        orders = []
+        orders, source_bytes = [], 0
         async for order in db.orders.find(order_query, {"_id": 0}).batch_size(200):
             if not order.get("invoice_id") and not order.get("commission_settled") and moneylib.order_fee(order) > 0:
+                source_bytes += len(BSON.encode(order))
+                if len(orders) >= MAX_INVOICE_LINES or source_bytes > MAX_INVOICE_SOURCE_BYTES:
+                    raise HTTPException(413, "Invoice exceeds the order count or 8 MiB source-data limit; contact support.")
                 orders.append(order)
-        ledger = getattr(db, "commission_ledger", None)
-        credits = await ledger.find({
-            "supplier_id": sup["id"], "type": "credit", "settlement_status": "pending",
-            "available_period": {"$lte": period_str},
-        }, {"_id": 0}).sort("created_at", 1).to_list(None) if ledger is not None else []
         if not orders:
             continue
+        ledger = getattr(db, "commission_ledger", None)
+        credits = []
+        if ledger is not None:
+            credit_cursor = ledger.find({
+                "supplier_id": sup["id"], "type": "credit", "settlement_status": "pending",
+                "available_period": {"$lte": period_str},
+            }, {"_id": 0}).sort("created_at", 1).batch_size(20)
+            async for credit in credit_cursor:
+                source_bytes += len(BSON.encode(credit))
+                if len(credits) >= MAX_INVOICE_LINES or source_bytes > MAX_INVOICE_SOURCE_BYTES:
+                    raise HTTPException(413, "Invoice exceeds the credit count or 8 MiB source-data limit; contact support.")
+                credits.append(credit)
         line_items, amount, sales, returned_sales = [], moneylib.ZERO, moneylib.ZERO, moneylib.ZERO
         for o in orders:
             c = moneylib.order_fee(o)
@@ -11650,6 +11713,7 @@ async def do_generate_invoices(period=None, supplier_id=None):
             })
             applied_credit_rows.append((credit, credit_amount, remaining_credit - credit_amount))
             credit_to_apply -= credit_amount
+        _check_invoice_lines(line_items)
         amount = max(moneylib.ZERO, accrued_amount - applied_credit)
         iid = str(uuid.uuid4())
         inv = {"id": iid, "invoice_no": f"INV-{period_str.replace('-', '')}-{iid.replace('-', '').upper()}",
@@ -11712,12 +11776,11 @@ async def do_generate_invoices(period=None, supplier_id=None):
             "billing", invoice_id=iid, notification_id=f"invoice-issued-{iid}",
         )
         if sup.get("email"):
-            email_jobs.append(_send_invoice_email_notice(
+            await _gather_limited([_send_invoice_email_notice(
                 iid, sup["email"], f"Your Distro Logistics commission invoice {inv['invoice_no']}",
                 invoice_email_html(inv), "invoice", pdf_invoice=inv,
-            ))
+            )])
         created.append(inv["invoice_no"])
-    await _gather_limited(email_jobs)
     return created
 
 
@@ -11798,13 +11861,16 @@ async def do_billing_check():
                 sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
             email_status = "no_recipient"
             if sup and sup.get("email"):
-                email_invoice = await _invoice_with_line_items(_decrypt_sensitive_fields(inv))
                 try:
+                    email_invoice = await _invoice_with_line_items(_decrypt_sensitive_fields(inv))
                     email_sent = await _send_invoice_email_notice(
                         inv["id"], sup["email"], f"Payment due soon: invoice {inv['invoice_no']}",
                         invoice_email_html(email_invoice), "due_soon_reminder",
                     )
                 except HTTPException as error:
+                    if error.status_code == 413:
+                        logger.error("Invoice reminder exceeds rendering limits: %s", inv["id"])
+                        continue
                     if error.status_code != 409:
                         raise
                     logger.warning("Invoice reminder already attempted; check provider: %s", inv["id"])
