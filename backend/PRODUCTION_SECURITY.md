@@ -67,7 +67,9 @@ db.createUser({
 })
 ```
 
-Set `MONGO_AUDIT_URL` to this user's TLS connection string and `AUDIT_DB_NAME=distro_audit`. Before switching the app, copy existing `financial_audit_logs` and `connection_audit_logs` into this database with a one-time migration using a database administrator account, preserve document `_id` values, and verify counts. The normal application Mongo user must not have privileges on `distro_audit`.
+Set `MONGO_AUDIT_URL` to this user's TLS connection string and `AUDIT_DB_NAME=distro_audit`. Before switching the app, copy existing `financial_audit_logs` and `connection_audit_logs` into this database with a one-time migration using a database administrator account, preserve document `_id` values, and verify counts.
+
+Distributor commission rate changes require the main and audit connections to identify the same MongoDB replica set and member hosts. The transaction uses the main application Mongo user, so an administrator must grant that user `insert` on `distro_audit.financial_audit_logs` if rate changes are to be enabled. Do not grant the main user `update`, `remove`, or broader audit database privileges; the dedicated audit user remains responsible for other audit reads and inserts. If the replica sets differ, the audit connection is unavailable, or the main user lacks the required permission, the rate change is rejected. Verify this configuration in a separate test environment before applying it to production.
 
 The Python `AppendOnlyCollection` facade also rejects update/delete operations and write stages such as `$out`/`$merge`; the MongoDB role is the actual enforcement boundary if application code is bypassed.
 
