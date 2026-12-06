@@ -214,11 +214,79 @@ def test_retailer_product_catalog_only_returns_stock_from_serving_warehouses(mon
     products = asyncio.run(server.list_products(user=user))
     distributors = asyncio.run(server.list_distributors(user=user))
 
-    assert [product["id"] for product in products] == ["product-1"]
-    assert products[0]["warehouse_id"] == "rustavi-warehouse"
-    assert products[0]["stock"] == 11
+    by_id = {product["id"]: product for product in products}
+    assert set(by_id) == {"product-1", "product-2"}
+    assert by_id["product-1"]["warehouse_id"] == "rustavi-warehouse"
+    assert by_id["product-1"]["stock"] == 11
+    assert by_id["product-2"]["warehouse_id"] == "rustavi-warehouse"
+    assert by_id["product-2"]["stock"] is None
     assert [distributor["id"] for distributor in distributors] == ["supplier-1"]
     assert distributors[0]["product_count"] == 1
+
+    monkeypatch.setattr(server, "resolve_store_branch", lambda _user, branch: asyncio.sleep(0, result=branch))
+    monkeypatch.setattr(server, "_store_city", lambda _user, _branch: asyncio.sleep(0, result="ბათუმი"))
+    branch_products = asyncio.run(server.list_products(branch_id="batumi-branch", user=user))
+    assert {product["id"]: product["stock"] for product in branch_products} == {
+        "product-1": 23, "product-2": 35,
+    }
+
+
+def test_cart_refresh_uses_selected_branch_warehouse_and_preserves_unknown_stock(monkeypatch):
+    db = type("MemoryDB", (), {
+        "supplier_warehouses": Collection([
+            {"id": "tbilisi", "supplier_id": "supplier-1", "servedCities": ["თბილისი"], "active": True},
+            {"id": "batumi", "supplier_id": "supplier-1", "servedCities": ["ბათუმი"], "active": True},
+        ]),
+        "warehouse_inventory": Collection([
+            {"product_id": "product-1", "supplier_id": "supplier-1", "warehouse_id": "tbilisi", "stock": 20},
+            {"product_id": "product-1", "supplier_id": "supplier-1", "warehouse_id": "batumi", "stock": 0},
+            {"product_id": "product-2", "supplier_id": "supplier-1", "warehouse_id": "batumi"},
+        ]),
+        "products": Collection([
+            {"id": "product-1", "supplier_id": "supplier-1", "stock": 100},
+            {"id": "product-2", "supplier_id": "supplier-1", "stock": 100},
+        ]),
+    })()
+    monkeypatch.setattr(server, "db", db)
+    monkeypatch.setattr(server, "_retailer_city", lambda _user: asyncio.sleep(0, result="თბილისი"))
+    monkeypatch.setattr(server, "resolve_store_branch", lambda _user, branch: asyncio.sleep(0, result=branch))
+    monkeypatch.setattr(server, "_store_city", lambda _user, _branch: asyncio.sleep(0, result="ბათუმი"))
+    monkeypatch.setattr(server, "_store_routing_address", lambda *_args: asyncio.sleep(0, result="ბათუმი"))
+    monkeypatch.setattr(server, "_apply_partner_pricing", lambda products, _store_id: asyncio.sleep(0, result=products))
+
+    products = asyncio.run(server.refresh_cart_product_prices(
+        server.CartPriceRefreshIn(product_ids=["product-1", "product-2"], branch_id="branch"),
+        user={"id": "store-1", "role": "retailer"},
+    ))
+    assert {product["id"]: product["stock"] for product in products} == {"product-1": 0, "product-2": None}
+
+
+def test_concurrent_reservations_cannot_oversell(monkeypatch):
+    class Inventory:
+        def __init__(self):
+            self.stock = 5
+            self.lock = asyncio.Lock()
+
+        async def update_one(self, query, update):
+            async with self.lock:
+                await asyncio.sleep(0)
+                assert query["stock"] == {"$gte": 4}
+                if self.stock < query["stock"]["$gte"]:
+                    return type("Result", (), {"modified_count": 0})()
+                self.stock += update["$inc"]["stock"]
+                return type("Result", (), {"modified_count": 1})()
+
+    inventory = Inventory()
+    monkeypatch.setattr(server, "db", type("MemoryDB", (), {"warehouse_inventory": inventory})())
+
+    async def reserve_twice():
+        return await asyncio.gather(*[
+            server.reserve_product_stock("supplier-1", "product-1", "warehouse-1", 4)
+            for _ in range(2)
+        ])
+
+    assert sorted(asyncio.run(reserve_twice())) == [False, True]
+    assert inventory.stock == 1
 
 
 def test_order_routing_prefers_the_most_specific_matching_city(monkeypatch):

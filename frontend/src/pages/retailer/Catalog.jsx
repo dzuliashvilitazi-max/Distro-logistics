@@ -10,6 +10,7 @@ import { useAuth } from "@/context/AuthContext";
 import { categoryKey } from "@/lib/i18n";
 import { normalizeEntityType, SECTOR_CATEGORY_MAPPING } from "@/lib/businessEntity";
 import { filterAndSortProducts } from "@/lib/productFilters";
+import { canAddStock, stockStatus } from "@/lib/stockStatus.mjs";
 import { ArrowLeft, Search, Filter, Plus, Minus, Package, Layers } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -492,13 +493,14 @@ function PriceNegotiationDialog({ product, onClose }) {
   );
 }
 
-export function OrderDialog({ product, onClose, onAdd }) {
+export function OrderDialog({ product, onClose, onAdd, existingQuantity = 0, disabled = false }) {
   const { t } = useI18n();
   const [qty, setQty] = useState(10);
-  useEffect(() => { if (product) setQty(product.moq); }, [product]);
+  useEffect(() => { if (product) setQty(product.moq || 1); }, [product?.id, product?.moq]);
   if (!product) return null;
   const unit = tierPrice(product, qty);
   const belowMoq = qty < product.moq;
+  const invalidStock = !canAddStock(product.stock, qty, existingQuantity);
   const tiers = [...(product.tier_pricing || [])].sort((a, b) => a.min_qty - b.min_qty);
 
   return (
@@ -510,7 +512,7 @@ export function OrderDialog({ product, onClose, onAdd }) {
             <ProductImage image={product.image} name={product.name} category={product.category} alt={product.name} className="h-24 w-24 rounded-lg border border-border object-cover" />
             <div className="min-w-0 text-sm text-muted-foreground">
               <p className="break-words">{product.description}</p>
-              <p className="mt-2 font-mono text-xs">{t("catalog.inStock")}: {product.stock} {t("common.units")}</p>
+              <p className="mt-2 font-mono text-xs">{stockStatus(product.stock) === "unknown" ? t("catalog.stockUnknown") : `${t({ in: "catalog.inStock", low: "catalog.lowStock", out: "catalog.outOfStock" }[stockStatus(product.stock)])}: ${product.stock} ${t("common.units")}`}</p>
             </div>
           </div>
 
@@ -535,11 +537,12 @@ export function OrderDialog({ product, onClose, onAdd }) {
               {[50, 100].map((n) => <Button key={n} variant="secondary" onClick={() => setQty((q) => q + n)} data-testid={`qty-add-${n}`}>+{n}</Button>)}
             </div>
             {belowMoq && <p className="mt-2 text-xs font-medium text-rose-500">{t("catalog.minOrderQty")} {product.moq} {t("common.units")}.</p>}
+            {invalidStock && <p className="mt-2 text-xs font-medium text-rose-500">{t("catalog.stockQuantityError")}</p>}
           </div>
         </div>
         <DialogFooter className="flex-row items-center justify-between gap-3 sm:justify-between">
           <div><p className="font-mono text-[11px] text-muted-foreground">{t("checkout.orderTotal")}</p><p className="text-2xl font-extrabold" data-testid="order-total">₾{(unit * qty).toFixed(2)}</p></div>
-          <Button size="lg" disabled={belowMoq} onClick={() => onAdd(product, qty)} data-testid="confirm-add-cart">{t("catalog.addToCart")}</Button>
+          <Button size="lg" disabled={disabled || belowMoq || invalidStock || product.isLocked || product.can_order === false} onClick={() => onAdd(product, qty)} data-testid="confirm-add-cart">{t("catalog.addToCart")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

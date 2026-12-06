@@ -846,6 +846,7 @@ class OrderIn(BaseModel):
 
 class CartPriceRefreshIn(BaseModel):
     product_ids: List[str] = Field(min_length=1, max_length=200)
+    branch_id: Optional[str] = Field(default=None, max_length=100)
 
     @field_validator("product_ids")
     @classmethod
@@ -2315,7 +2316,8 @@ async def me(user: dict = Depends(get_current_user)):
 # ---------- products ----------
 async def _apply_regional_product_stock(products: List[dict], city: Optional[str] = None,
                                         warehouse_id: Optional[str] = None,
-                                        fallback_address: Optional[str] = None) -> List[dict]:
+                                        fallback_address: Optional[str] = None,
+                                        include_missing: bool = False) -> List[dict]:
     if not products:
         return products
     warehouse_collection = getattr(db, "supplier_warehouses", None)
@@ -2382,10 +2384,14 @@ async def _apply_regional_product_stock(products: List[dict], city: Optional[str
         if selected_id:
             if stock.get("warehouse_id") != selected_id:
                 continue
-            stock_by_product[stock["product_id"]] = (int(stock.get("stock", 0)), stock.get("warehouse_id"))
+            quantity = stock.get("stock")
+            stock_by_product[stock["product_id"]] = (int(quantity) if quantity is not None else None, stock.get("warehouse_id"))
         else:
             current, _warehouse = stock_by_product.get(stock["product_id"], (0, None))
-            stock_by_product[stock["product_id"]] = (current + int(stock.get("stock", 0)), None)
+            quantity = stock.get("stock")
+            stock_by_product[stock["product_id"]] = (
+                current + int(quantity) if current is not None and quantity is not None else None, None,
+            )
     for product in products:
         routed = routed_by_supplier.get(product.get("supplier_id"))
         if routed:
@@ -2394,15 +2400,15 @@ async def _apply_regional_product_stock(products: List[dict], city: Optional[str
                 product["warehouse_id"] = routed
                 product["stock"] = regional_stock[0]
             else:
-                product["warehouse_id"] = None
-                product["stock"] = 0
+                product["warehouse_id"] = routed if include_missing else None
+                product["stock"] = None if include_missing else 0
             continue
         if product.get("id") in stock_by_product:
             product["stock"], product["warehouse_id"] = stock_by_product[product["id"]]
         else:
             product["warehouse_id"] = None
             if city_filtered or warehouse_id and warehouse_id not in {"all", ""} or fallback_address:
-                product["stock"] = 0
+                product["stock"] = None if include_missing else 0
     return products
 
 
@@ -2635,7 +2641,7 @@ async def _attach_supplier_logos(docs: List[dict]) -> List[dict]:
 async def list_products(category: Optional[str] = None, supplier_id: Optional[str] = None,
                         search: Optional[str] = None, availability: Optional[str] = None,
                         city: Optional[str] = None, cities: Optional[str] = None,
-                        warehouse_id: Optional[str] = None,
+                        warehouse_id: Optional[str] = None, branch_id: Optional[str] = None,
                         user: Optional[dict] = Depends(get_current_user)):
     selected_warehouse_id = None
     if user and user.get("role") == "supplier":
@@ -2647,6 +2653,8 @@ async def list_products(category: Optional[str] = None, supplier_id: Optional[st
     is_retailer = bool(user and user.get("role") == "retailer")
     serving_ids = None
     retailer_city = await _retailer_city(user)
+    if is_retailer and branch_id:
+        retailer_city = await _store_city(user, await resolve_store_branch(user, branch_id))
     city_filter = [retailer_city] if retailer_city else _parse_city_filter(city, cities)
     if is_retailer and city_filter:
         city_filter = city_filter[:1]
@@ -2724,7 +2732,7 @@ async def list_products(category: Optional[str] = None, supplier_id: Optional[st
     is_supplier = bool(user and user.get("role") == "supplier")
     docs = await _apply_regional_product_stock(
         docs, city if not is_supplier else None, selected_warehouse_id,
-        (user or {}).get("city") if is_retailer else None,
+        (user or {}).get("city") if is_retailer else None, include_missing=is_retailer,
     )
     if regional_warehouse_ids is not None:
         docs = [
@@ -3079,6 +3087,11 @@ async def refresh_cart_product_prices(
     products = await db.products.find(
         {"id": {"$in": body.product_ids}}, {"_id": 0},
     ).to_list(len(body.product_ids))
+    city = await _retailer_city(user)
+    if body.branch_id:
+        city = await _store_city(user, await resolve_store_branch(user, body.branch_id))
+    routing_address = await _store_routing_address(user, body.branch_id, user.get("address") or "")
+    products = await _apply_regional_product_stock(products, city, fallback_address=routing_address or " ", include_missing=True)
     priced_products = await _apply_partner_pricing(products, store_id)
     return [{
         "id": product["id"],
@@ -3087,7 +3100,7 @@ async def refresh_cart_product_prices(
         "name": product.get("name", ""),
         "image": product.get("image", ""),
         "moq": product.get("moq", 1),
-        "stock": product.get("stock", 0),
+        "stock": product.get("stock"),
         "price_per_unit": product.get("price_per_unit", 0),
         "tier_pricing": product.get("tier_pricing", []),
         "base_price": product.get("base_price"),

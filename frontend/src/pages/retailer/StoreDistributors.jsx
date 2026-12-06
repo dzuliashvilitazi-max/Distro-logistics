@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, requestErrorMessage } from "@/lib/api";
 import { LogoAvatar } from "@/components/BusinessLogo";
 import ProductImage from "@/components/ProductImage";
 import DistributorCategoryBadges from "@/components/DistributorCategoryBadges";
 import StoreOfferPrice from "@/components/StoreOfferPrice";
 import { useCart } from "@/context/CartContext";
+import { useStoreBranch } from "@/context/StoreBranchContext";
 import { OrderDialog } from "@/pages/retailer/Catalog";
 import ProductFilterBar from "@/components/ProductFilterBar";
 import { filterAndSortProducts } from "@/lib/productFilters";
+import { canAddStock, stockStatus } from "@/lib/stockStatus.mjs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -18,7 +20,8 @@ import { useI18n } from "@/context/I18nContext";
 
 export default function StoreDistributors() {
   const { t } = useI18n();
-  const { addItem } = useCart();
+  const { addItem, items } = useCart();
+  const { activeBranch } = useStoreBranch();
   const [distributors, setDistributors] = useState([]);
   const [incomingInvitations, setIncomingInvitations] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -31,10 +34,15 @@ export default function StoreDistributors() {
   const [priceSort, setPriceSort] = useState("default");
   const [packageType, setPackageType] = useState("");
   const [packageSize, setPackageSize] = useState("");
+  const [stockFilter, setStockFilter] = useState("all");
+  const [stockRefreshError, setStockRefreshError] = useState(false);
   const [orderProduct, setOrderProduct] = useState(null);
   const [disconnecting, setDisconnecting] = useState(null);
   const [busy, setBusy] = useState(false);
   const [respondingId, setRespondingId] = useState("");
+  const addingRef = useRef(false);
+  const catalogVersion = useRef(0);
+  const refreshVersion = useRef(0);
 
   const loadConnections = useCallback(async () => {
     setLoading(true);
@@ -84,10 +92,18 @@ export default function StoreDistributors() {
     setLoadingProducts(true);
     setProducts([]);
     setCategorySources([]);
-    api.get("/products", { params: { supplier_id: selected.distributor_id } })
-      .then(({ data }) => live && setProducts(Array.isArray(data) ? data : []))
-      .catch((error) => toast.error(requestErrorMessage(error)))
-      .finally(() => live && setLoadingProducts(false));
+    const refresh = () => {
+      const version = ++refreshVersion.current;
+      return api.get("/products", { params: { supplier_id: selected.distributor_id, branch_id: activeBranch?.id } })
+      .then(({ data }) => {
+        if (!Array.isArray(data)) throw new Error(t("catalog.loadError"));
+        if (live && version === refreshVersion.current) { setProducts(data); setStockRefreshError(false); }
+      })
+      .catch((error) => { if (live && version === refreshVersion.current) { setStockRefreshError(true); toast.error(requestErrorMessage(error)); } })
+      .finally(() => { if (live && version === refreshVersion.current) setLoadingProducts(false); });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 30000);
     api.get("/categories/options")
       .then(({ data }) => {
         if (!live) return;
@@ -95,20 +111,51 @@ export default function StoreDistributors() {
         setCategory("");
       })
       .catch(() => live && setCategorySources([]));
-    return () => { live = false; };
-  }, [selected]);
+    return () => { live = false; catalogVersion.current += 1; window.clearInterval(timer); };
+  }, [selected, activeBranch?.id, t]);
 
   useEffect(() => {
     setCategory("");
     setPriceSort("default");
     setPackageType("");
     setPackageSize("");
+    setStockFilter("all");
   }, [selected?.distributor_id]);
 
   const name = (c) => c.distributor?.business_name || c.distributor?.name || c.distributor_id;
   const visible = useMemo(() => filterAndSortProducts(products, {
     query: search, sortBy: priceSort, packageType, packageSize, category, categories: categorySources,
-  }), [products, search, priceSort, packageType, packageSize, category, categorySources]);
+  }).filter((p) => stockFilter === "all" || stockStatus(p.stock) === stockFilter),
+  [products, search, priceSort, packageType, packageSize, category, categorySources, stockFilter]);
+  const currentOrderProduct = orderProduct && products.find((p) => p.id === orderProduct.id);
+  const addToCart = async (product, qty) => {
+    if (addingRef.current) return;
+    addingRef.current = true;
+    const catalog = catalogVersion.current;
+    const version = ++refreshVersion.current;
+    try {
+      const { data } = await api.get("/products", { params: { supplier_id: selected.distributor_id, branch_id: activeBranch?.id } });
+      if (catalog !== catalogVersion.current) return;
+      if (!Array.isArray(data)) throw new Error(t("catalog.loadError"));
+      if (version === refreshVersion.current) { setProducts(data); setStockRefreshError(false); }
+      const fresh = data.find((p) => p.id === product.id);
+      const existing = items.find((item) => item.product_id === product.id)?.quantity || 0;
+      if (!fresh || fresh.isLocked || fresh.can_order === false || !canAddStock(fresh.stock, qty, existing)) {
+        toast.error(t("catalog.stockChanged"));
+        return;
+      }
+      addItem(fresh, qty);
+      toast.success(`${qty} × ${fresh.name} — ${t("catalog.addedToCart")}`);
+      setOrderProduct(null);
+    } catch (error) {
+      if (catalog === catalogVersion.current) {
+        setStockRefreshError(true);
+        toast.error(requestErrorMessage(error));
+      }
+    } finally {
+      addingRef.current = false;
+    }
+  };
 
   return (
     <div>
@@ -198,19 +245,34 @@ export default function StoreDistributors() {
             onCategoryChange={setCategory}
             categories={categorySources}
           />
+          <label className="text-sm">
+            <span className="sr-only">{t("common.stock")}</span>
+            <select value={stockFilter} onChange={(event) => setStockFilter(event.target.value)} className="h-9 rounded-md border border-input bg-background px-2">
+              <option value="all">{t("catalog.allStock")}</option>
+              <option value="in">{t("catalog.inStock")}</option>
+              <option value="low">{t("catalog.lowStock")}</option>
+              <option value="out">{t("catalog.outOfStock")}</option>
+            </select>
+          </label>
         </div>
+        {stockRefreshError && <p role="alert" className="mb-3 text-sm text-destructive">{t("catalog.stockRefreshError")}</p>}
         {loadingProducts ? <p className="py-10 text-center text-sm text-muted-foreground">იტვირთება...</p>
           : visible.length === 0 ? <div className="flex flex-col items-center rounded-xl border border-dashed border-border py-16 text-center"><Package className="h-10 w-10 text-muted-foreground" /><p className="mt-3 text-sm text-muted-foreground">პროდუქტები არ მოიძებნა</p></div>
-          : <div className="grid auto-rows-fr grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {visible.map((p) => (
+          : <div className="grid max-w-7xl auto-rows-fr grid-cols-1 gap-3 min-[360px]:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {visible.map((p) => {
+              const status = stockStatus(p.stock);
+              const statusClass = { in: "bg-emerald-100 text-emerald-800", low: "bg-amber-100 text-amber-900", out: "bg-rose-100 text-rose-800", unknown: "bg-secondary text-muted-foreground" }[status];
+              const statusLabel = { in: t("catalog.inStock"), low: t("catalog.lowStock"), out: t("catalog.outOfStock"), unknown: t("catalog.stockUnknown") }[status];
+              return (
               <div key={p.id} data-testid={`exclusive-product-${p.id}`} className="flex h-full flex-col overflow-hidden rounded-xl border border-border bg-card">
-                <div className="flex aspect-[4/3] items-center justify-center bg-secondary p-4">
+                <div className="flex aspect-[4/3] items-center justify-center bg-secondary p-3">
                   <ProductImage image={p.image} name={p.name} category={p.category} alt={p.name} className="h-full w-full object-contain" />
                 </div>
                 <div className="flex flex-1 flex-col p-4">
                   <h3 className="line-clamp-2 text-sm font-semibold">{p.name}</h3>
+                  <span className={`mt-2 w-fit rounded-full px-2 py-1 text-xs font-medium ${statusClass}`}>{statusLabel}</span>
                   {String(p.description || "").trim() && <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">{String(p.description).trim()}</p>}
-                  {(p.sku || p.barcode) && <p className="mt-1 break-words font-mono text-[10px] text-muted-foreground">
+                  {(p.sku || p.barcode) && <p className="mt-1 line-clamp-2 break-all font-mono text-[10px] text-muted-foreground">
                     {p.sku && <span>{t("catalog.sku")}: {p.sku}</span>}{p.sku && p.barcode && <span> · </span>}{p.barcode && <span>{t("catalog.barcode")}: {p.barcode}</span>}
                   </p>}
                   <div className="mt-auto pt-3">
@@ -220,14 +282,15 @@ export default function StoreDistributors() {
                         {p.base_price != null && Number(p.base_price) !== Number(p.price_per_unit) &&
                           <p className="font-mono text-[11px] text-muted-foreground line-through">₾{Number(p.base_price).toFixed(2)}</p>}
                       </>}
-                    <p className="font-mono text-[11px] text-muted-foreground">{t("catalog.moq")} {p.moq}{p.unit ? ` ${p.unit}` : ""}</p>
-                    <Button className="mt-4 w-full" disabled={p.stock <= 0 || p.isLocked} onClick={() => setOrderProduct(p)} data-testid={`exclusive-order-${p.id}`}>
-                      🛒 კალათაში დამატება / შეკვეთა
+                    <p className="line-clamp-1 break-all text-xs text-muted-foreground">{t("catalog.unit")}: {p.unit || "—"}</p>
+                    {p.moq != null && <p className="line-clamp-1 break-all font-mono text-[11px] text-muted-foreground">{t("catalog.moq")} {p.moq}{p.unit ? ` ${p.unit}` : ""}</p>}
+                    <Button className="mt-3 h-auto min-h-10 w-full whitespace-normal text-center text-xs" disabled={stockRefreshError || status === "out" || status === "unknown" || p.isLocked || p.can_order === false || Number(p.moq || 1) > Number(p.stock)} onClick={() => setOrderProduct(p)} data-testid={`exclusive-order-${p.id}`}>
+                      {t("catalog.addToCart")}
                     </Button>
                   </div>
                 </div>
               </div>
-            ))}
+            ); })}
           </div>}
       </section>}
 
@@ -244,8 +307,8 @@ export default function StoreDistributors() {
         </DialogContent>
       </Dialog>
 
-      <OrderDialog product={orderProduct} onClose={() => setOrderProduct(null)}
-        onAdd={(prod, qty) => { addItem(prod, qty); toast.success(`${qty} × ${prod.name} — დამატებულია კალათაში`); setOrderProduct(null); }} />
+      <OrderDialog product={currentOrderProduct || null} existingQuantity={items.find((item) => item.product_id === orderProduct?.id)?.quantity || 0}
+        disabled={stockRefreshError} onClose={() => setOrderProduct(null)} onAdd={addToCart} />
     </div>
   );
 }

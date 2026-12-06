@@ -15,6 +15,7 @@ import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import StoreOfferPrice from "@/components/StoreOfferPrice";
+import { canAddStock } from "@/lib/stockStatus.mjs";
 
 const PAY_ICON = { cash: Banknote, tbc: CreditCard, bog: CreditCard, consignment: FileClock, bank_transfer: Banknote };
 
@@ -36,14 +37,15 @@ export default function Cart() {
   const [refreshingPrices, setRefreshingPrices] = useState(items.length > 0);
   const [priceRefreshError, setPriceRefreshError] = useState("");
   const [unavailableProductIds, setUnavailableProductIds] = useState([]);
-  const refreshInFlight = useRef(false);
+  const refreshVersion = useRef(0);
   const productIdsKey = [...new Set(items.map((item) => item.product_id))].sort().join("|");
   const refreshCartPrices = useCallback(async () => {
-    if (!productIdsKey || refreshInFlight.current) return;
-    refreshInFlight.current = true;
+    if (!productIdsKey) return;
+    const version = ++refreshVersion.current;
     setRefreshingPrices(true);
     try {
-      const { data } = await api.post("/cart/prices", { product_ids: productIdsKey.split("|") });
+      const { data } = await api.post("/cart/prices", { product_ids: productIdsKey.split("|"), branch_id: activeBranch?.id });
+      if (version !== refreshVersion.current) return;
       const returnedIds = new Set(data.map((product) => product.id));
       refreshProducts(data);
       setUnavailableProductIds(data.filter((product) => product.can_order === false).map((product) => product.id));
@@ -51,12 +53,12 @@ export default function Cart() {
       setUnavailableProductIds((current) => [...new Set([...current, ...missingIds])]);
       setPriceRefreshError("");
     } catch (requestError) {
+      if (version !== refreshVersion.current) return;
       setPriceRefreshError("მიმდინარე ფასები ვერ განახლდა. კალათის შეკვეთამდე ხელახლა სცადეთ.");
     } finally {
-      refreshInFlight.current = false;
-      setRefreshingPrices(false);
+      if (version === refreshVersion.current) setRefreshingPrices(false);
     }
-  }, [productIdsKey, refreshProducts]);
+  }, [productIdsKey, refreshProducts, activeBranch?.id]);
 
   useEffect(() => {
     if (!productIdsKey) {
@@ -67,7 +69,7 @@ export default function Cart() {
     }
     void refreshCartPrices();
     const timer = window.setInterval(refreshCartPrices, 30000);
-    return () => window.clearInterval(timer);
+    return () => { window.clearInterval(timer); refreshVersion.current += 1; };
   }, [productIdsKey, refreshCartPrices]);
 
   useEffect(() => {
@@ -79,6 +81,7 @@ export default function Cart() {
   }, []);
 
   const lines = useMemo(() => items.map((i) => ({ ...i, unit: tierPrice(i, i.quantity), subtotal: tierPrice(i, i.quantity) * i.quantity })), [items]);
+  const invalidStock = lines.some((line) => !canAddStock(line.stock, line.quantity));
   const total = lines.reduce((s, l) => s + l.subtotal, 0);
   const pricesReady = !refreshingPrices && !priceRefreshError && unavailableProductIds.length === 0;
   const groups = useMemo(() => {
@@ -98,6 +101,7 @@ export default function Cart() {
     const locationLng = activeBranch?.lng ?? activeBranch?.route_coordinates?.lng ?? activeBranch?.route_coordinates?.lon;
     if (!Number.isFinite(locationLat) || !Number.isFinite(locationLng)) { toast.error(t("checkout.pinAddress")); return; }
     for (const l of lines) if (l.quantity < l.moq) { toast.error(`${l.name} — ${t("checkout.belowMoq")} (${l.moq})`); return; }
+    if (invalidStock) { toast.error(t("catalog.stockQuantityError")); return; }
     setPlacing(true);
     try {
       const { data: connections } = await api.get("/connections/mine");
@@ -213,6 +217,7 @@ export default function Cart() {
                   ? <div className="mt-2"><StoreOfferPrice product={l} quantity={l.quantity} compact /></div>
                   : <p className="mt-0.5 text-sm text-muted-foreground">₾{l.unit.toFixed(2)} {t("catalog.perUnit")} · {t("catalog.moq")} {l.moq}</p>}
                 {unavailableProductIds.includes(l.product_id) && <p className="mt-1 text-xs text-rose-500" role="alert">პროდუქტი ამ დისტრიბუტორისგან შეკვეთისთვის ხელმისაწვდომი აღარ არის.</p>}
+                {!canAddStock(l.stock, l.quantity) && <p className="mt-1 text-xs text-rose-500" role="alert">{t("catalog.stockQuantityError")}</p>}
                 <div className="mt-2 flex items-center gap-2">
                   <Button variant="outline" size="icon" className="h-8 w-8" onClick={() => updateQty(l.product_id, Math.max(1, l.quantity - 10))} data-testid={`cart-minus-${l.product_id}`}><Minus className="h-3.5 w-3.5" /></Button>
                   <Input type="number" value={l.quantity} onChange={(e) => updateQty(l.product_id, Math.max(1, parseInt(e.target.value) || 1))} className="h-8 w-20 text-center" data-testid={`cart-qty-${l.product_id}`} />
@@ -267,7 +272,7 @@ export default function Cart() {
               {groups.length > 1 && <p className="mt-1 text-xs text-muted-foreground" data-testid="multi-distributor-notice">კალათა შეიცავს {groups.length} დისტრიბუტორის პროდუქტებს; თითოეულს ცალკე შეკვეთა გაეგზავნება.</p>}
               <div className="mt-2 flex items-center justify-between"><span className="text-base font-semibold">{t("checkout.orderTotal")}</span><span className="text-2xl font-extrabold" data-testid="cart-total">{pricesReady ? `₾${total.toFixed(2)}` : "—"}</span></div>
             </div>
-            <Button className="h-12 w-full text-base" onClick={checkout} disabled={placing || refreshingPrices || Boolean(priceRefreshError) || unavailableProductIds.length > 0} data-testid="place-order-btn">
+            <Button className="h-12 w-full text-base" onClick={checkout} disabled={placing || refreshingPrices || Boolean(priceRefreshError) || unavailableProductIds.length > 0 || invalidStock} data-testid="place-order-btn">
               {placing || refreshingPrices ? <Loader2 className="h-5 w-5 animate-spin" /> : <><Truck className="mr-2 h-5 w-5" /> {t("checkout.placeOrder")}</>}
             </Button>
           </div>

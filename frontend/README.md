@@ -126,6 +126,11 @@ is selected in the top bar; checkout, order history, finance, and the price calc
 branch, while `/store/analytics` compares all branches. Existing store orders are assigned to the
 migrated main branch.
 
+The My Distributors catalog uses the active branch's serving warehouse. Stock below 50 units is
+shown as low; missing stock is unknown and cannot be ordered. The catalog refreshes every 30
+seconds and before adding an item. Checkout rechecks stock and atomically reserves each line;
+availability can therefore change between viewing a product and placing an order.
+
 `/store/integrations` creates per-retailer bearer tokens; tokens are stored as hashes and shown only
 when created or rotated. Connected POS clients pull delivered purchases from
 `GET /api/store/integrations/orders` and push sales batches to
