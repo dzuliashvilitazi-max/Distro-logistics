@@ -8,7 +8,8 @@ import { useCart } from "@/context/CartContext";
 import { useStoreBranch } from "@/context/StoreBranchContext";
 import { OrderDialog } from "@/pages/retailer/Catalog";
 import ProductFilterBar from "@/components/ProductFilterBar";
-import { filterAndSortProducts } from "@/lib/productFilters";
+import { filterAndSortProducts, productCategoryOptions } from "@/lib/productFilters";
+import { categoryKey } from "@/lib/i18n";
 import { canAddStock, stockStatus } from "@/lib/stockStatus.mjs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -127,6 +128,7 @@ export default function StoreDistributors() {
     query: search, sortBy: priceSort, packageType, packageSize, category, categories: categorySources,
   }).filter((p) => stockFilter === "all" || stockStatus(p.stock) === stockFilter),
   [products, search, priceSort, packageType, packageSize, category, categorySources, stockFilter]);
+  const categoryOptions = useMemo(() => productCategoryOptions(products, categorySources), [products, categorySources]);
   const currentOrderProduct = orderProduct && products.find((p) => p.id === orderProduct.id);
   const addToCart = async (product, qty) => {
     if (addingRef.current) return;
@@ -227,10 +229,12 @@ export default function StoreDistributors() {
           ))}
         </div>)}
 
-      {selected && <section>
+      {selected && <section className="min-w-0">
         <div className="mb-4 flex flex-wrap items-center gap-3">
           <Button variant="ghost" onClick={() => { setSelected(null); setCategory(""); }}><ArrowLeft className="mr-2 h-4 w-4" />უკან</Button>
           <h2 className="text-lg font-semibold">{name(selected)}</h2>
+        </div>
+        <div className="mb-3 flex min-w-0 flex-col gap-3 lg:flex-row lg:items-center">
           <ProductFilterBar
             products={products}
             query={search}
@@ -241,9 +245,6 @@ export default function StoreDistributors() {
             onPackageTypeChange={setPackageType}
             packageSize={packageSize}
             onPackageSizeChange={setPackageSize}
-            category={category}
-            onCategoryChange={setCategory}
-            categories={categorySources}
           />
           <label className="text-sm">
             <span className="sr-only">{t("common.stock")}</span>
@@ -254,6 +255,20 @@ export default function StoreDistributors() {
               <option value="out">{t("catalog.outOfStock")}</option>
             </select>
           </label>
+        </div>
+        <div role="group" aria-label={t("catalog.category")} data-testid="product-category-pills"
+          className="mb-4 flex w-full min-w-0 flex-nowrap gap-2 overflow-x-auto py-1 pr-3 [-webkit-overflow-scrolling:touch] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {[{ value: "", label: t("usr.all"), count: products.length }, ...categoryOptions.map((option) => ({
+            ...option, label: option.label === "Other" ? t("catalog.otherCategory") : t(categoryKey(option.label)),
+          }))].map((option) => (
+            <button key={option.value} type="button" aria-pressed={category === option.value}
+              onClick={() => setCategory(option.value)}
+              className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1.5 text-[13px] font-medium leading-5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${category === option.value
+                ? "border-gray-900 bg-gray-900 text-white"
+                : "border-gray-300 bg-white text-gray-900 hover:bg-gray-100"}`}>
+              {option.label} ({option.count})
+            </button>
+          ))}
         </div>
         {stockRefreshError && <p role="alert" className="mb-3 text-sm text-destructive">{t("catalog.stockRefreshError")}</p>}
         {loadingProducts ? <p className="py-10 text-center text-sm text-muted-foreground">იტვირთება...</p>
