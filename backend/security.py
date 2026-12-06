@@ -105,8 +105,8 @@ class AppendOnlyCollection:
     def __init__(self, resolve: Callable[[], Any]):
         self._resolve = resolve
 
-    async def insert_one(self, document: dict):
-        return await self._resolve().insert_one(redact(document))
+    async def insert_one(self, document: dict, **kwargs):
+        return await self._resolve().insert_one(redact(document), **kwargs)
 
     def aggregate(self, pipeline, *args, **kwargs):
         if any(isinstance(stage, dict) and ({"$out", "$merge"} & stage.keys()) for stage in pipeline):

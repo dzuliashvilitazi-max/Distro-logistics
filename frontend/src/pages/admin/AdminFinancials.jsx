@@ -32,6 +32,44 @@ function Stat({ label, value, tone }) {
   );
 }
 
+function SupplierCommission({ supplier, onSaved }) {
+  const { t } = useI18n();
+  const [value, setValue] = useState(supplier.platform_commission_rate == null ? "" : String(supplier.platform_commission_rate));
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    setValue(supplier.platform_commission_rate == null ? "" : String(supplier.platform_commission_rate));
+  }, [supplier.platform_commission_rate]);
+  const save = async () => {
+    const enabled = value.trim() !== "";
+    const rate = Number(value);
+    if (enabled && (!Number.isFinite(rate) || rate < 0 || rate > 100)) {
+      toast.error(t("adm.feeRateInvalid"));
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.put(`/admin/users/${encodeURIComponent(supplier.supplier_id)}/commission`, {
+        enabled, customCommissionType: enabled ? "percent" : null,
+        customCommissionValue: enabled ? rate : null, commissionPayer: "supplier",
+      });
+      toast.success(t("adm.feeSaved"));
+      onSaved();
+    } catch (error) {
+      toast.error(formatApiError(error.response?.data?.detail));
+    } finally { setSaving(false); }
+  };
+  return <div className="mt-4 flex flex-wrap items-end gap-2">
+    <label className="space-y-1 text-xs text-muted-foreground">
+      <span>{t("bill.individualRate")}</span>
+      <input type="number" min="0" max="100" step="0.01" value={value}
+        placeholder={t("bill.platformRate")} onChange={(event) => setValue(event.target.value)}
+        className="h-9 w-40 rounded-md border border-input bg-background px-3 text-sm text-foreground" />
+    </label>
+    <Button size="sm" variant="outline" onClick={save} disabled={saving}>{t("common.save")}</Button>
+    <span className="text-xs text-muted-foreground">{t("bill.individualRateHint")}</span>
+  </div>;
+}
+
 export default function AdminFinancials() {
   const { t } = useI18n();
   const [data, setData] = useState(null);
@@ -125,11 +163,32 @@ export default function AdminFinancials() {
     finally { setBusy(""); }
   };
 
+  const generateForSupplier = async (supplier) => {
+    setBusy(`${supplier.supplier_id}-generate`);
+    try {
+      const { data: result } = await api.post(`/admin/suppliers/${encodeURIComponent(supplier.supplier_id)}/invoices/generate`);
+      toast.success(result.count ? `${result.count} ${t("bill.generated")}` : t("bill.generateNone"));
+      load();
+    } catch (error) {
+      toast.error(formatApiError(error.response?.data?.detail));
+    } finally { setBusy(""); }
+  };
+
   const remind = async (inv) => {
     setBusy(inv.id + "-r");
     try { await api.post(`/admin/invoices/${inv.id}/remind`); toast.success(t("bill.reminderSent")); }
     catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
     finally { setBusy(""); }
+  };
+
+  const resendInvoice = async (inv) => {
+    setBusy(`${inv.id}-send`);
+    try {
+      await api.post(`/admin/invoices/${encodeURIComponent(inv.id)}/send`);
+      toast.success(t("bill.invoiceSent"));
+    } catch (error) {
+      toast.error(formatApiError(error.response?.data?.detail));
+    } finally { setBusy(""); }
   };
 
   const downloadPdf = async (inv) => {
@@ -231,6 +290,12 @@ export default function AdminFinancials() {
               <div><p className="text-xs text-muted-foreground">{t("bill.outstanding")}</p><p className="font-semibold text-rose-500">{money(s.outstanding)}</p></div>
               <div><p className="text-xs text-muted-foreground">{t("bill.collected")}</p><p className="font-semibold text-delivered">{money(s.collected)}</p></div>
             </div>
+            <SupplierCommission supplier={s} onSaved={load} />
+            <Button className="mt-3" size="sm" variant="outline" onClick={() => generateForSupplier(s)}
+              disabled={busy === `${s.supplier_id}-generate`}>
+              {busy === `${s.supplier_id}-generate` && <Loader2 className="mr-1 h-4 w-4 animate-spin" />}
+              {t("bill.generateSupplier")}
+            </Button>
 
             {s.checkout_collected > 0 && (
               <p className="mt-2 text-xs text-muted-foreground" data-testid={`checkout-collected-${s.supplier_id}`}>
@@ -262,6 +327,9 @@ export default function AdminFinancials() {
                         <td className="px-3 py-2">
                           <div className="flex justify-end gap-1.5">
                             <Button size="sm" variant="ghost" onClick={() => downloadPdf(inv)} data-testid={`fin-download-${inv.invoice_no}`}><Download className="h-4 w-4" /></Button>
+                            <Button size="sm" variant="outline" onClick={() => resendInvoice(inv)} disabled={busy === `${inv.id}-send`}>
+                              {busy === `${inv.id}-send` && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}{t("bill.resendInvoice")}
+                            </Button>
                             {inv.effective_status !== "paid" && (
                               <>
                                 <Button size="sm" variant="outline" onClick={() => remind(inv)} disabled={busy === inv.id + "-r"} data-testid={`fin-remind-${inv.invoice_no}`}>

@@ -63,6 +63,55 @@ The backend runs the idempotent MongoDB data migration in `backend/migrations/st
 application startup. It backfills existing orders with payment balances and payment-ledger entries;
 the migration does not require manual SQL changes.
 
+## Platform commission settings
+
+The admin financial page supports an optional distributor-specific percentage. A blank rate uses
+the platform-wide rate; changes apply only to new orders, which retain their rate snapshot.
+Before generating platform commission invoices, an admin must enter and save the actual issuer
+name, tax ID and valid Georgian IBAN in admin settings. Existing invoice snapshots are not changed.
+Automatic generation uses the previous billing month. Manual generation for a distributor includes
+all delivered, uninvoiced orders. Invoice creation requires MongoDB transactions (replica set or
+Atlas). Partial commission-invoice payments are not yet supported.
+
+The supplier billing summary excludes invoiced or settled orders from accrued commission, so an
+invoice is not counted again in the payable total. Critical invoice-number and commission-ledger
+and notification ID unique indexes must be created successfully before the backend starts.
+
+Invoice email attempts use a unique event claim and a provider idempotency key. A failed or
+interrupted attempt may have reached the provider, so it is not retried automatically; an operator
+must verify delivery with the provider. Email and reminders for invoices created before this guard
+are blocked because their delivery history may be incomplete.
+
+The current implementation does not support invoice generation on standalone MongoDB. Distributor
+commission rate changes and their audit entry require a MongoDB transaction using the main database.
+If `MONGO_AUDIT_URL` configures a separate audit client, those rate changes are blocked rather than
+performed without an atomic audit. Since production requires `MONGO_AUDIT_URL`, distributor rate
+changes are currently unavailable in production until a secure cross-client audit design is
+implemented. A transaction commit can have an uncertain outcome after a connection failure;
+refresh the rate and audit log before retrying. Do not deploy these financial changes until the
+remaining limitations are addressed and real email delivery has been verified.
+New commission invoices store lines separately in `invoice_line_items`. Administrators and the
+owning distributor can read `GET /api/invoices/{id}/lines?limit=100&skip=0`, which returns
+`items`, `total`, `limit` and `skip` (limit 1–200). Legacy invoices with embedded lines remain
+readable through the same endpoint. Invoice headers returned by the invoice list do not include
+`line_items`, including for legacy invoices; clients needing details must use the paginated endpoint.
+Invoice order scans use a batched cursor, but generation still retains eligible orders, credits
+and lines in memory and PDF/email rendering loads all lines; large invoices are not yet supported.
+There is no enforced invoice-size or concurrent-render limit and no verified safe maximum. Do not
+generate or render large invoices in production: these operations can exhaust server memory.
+The paginated lines endpoint does not make invoice generation, PDF rendering, or email bounded.
+When a bank checkout request times out, stock is retained and the backend attempts to store a
+checkout reconciliation record. Database failures return an error with the checkout reference. If
+the record exists but order storage fails, its `orders_state` remains `pending`; replaying the
+same operation is idempotent. If the database is unavailable before the record is stored, the
+reservation may still be untracked. Automatic recovery, bank reconciliation, real-bank timeout
+testing and real email delivery testing are not yet available.
+
+To run the opt-in real-MongoDB integration test from the backend directory, set
+`FINANCE_REAL_MONGO_TESTS=1` and run `python -m pytest -n 0 tests/test_finance_real_mongodb.py`.
+It creates isolated, randomly named databases on the configured MongoDB server and removes their
+test collections afterward; it does not send email or contact a bank.
+
 ## Store branches, POS sync, pricing, and analytics
 
 Retailers land on `/store` and can manage branch addresses at `/store/branches`. The active branch

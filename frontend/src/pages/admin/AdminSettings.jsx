@@ -79,6 +79,7 @@ export default function AdminSettings() {
 
       <div className="rounded-xl border border-border bg-card p-6">
         <h3 className="flex items-center gap-2 text-lg font-semibold"><Building2 className="h-5 w-5 text-primary" /> {t("bill.issuerSettings")}</h3>
+        {!s.issuer_confirmed && <p role="status" className="mt-3 text-sm text-amber-600">{t("bill.issuerConfirmationRequired")}</p>}
         <div className="mt-4 space-y-4">
           <div><Label htmlFor="iname">{t("bill.issuerName")}</Label><Input id="iname" value={s.issuer_name || ""} onChange={(e) => setS({ ...s, issuer_name: e.target.value })} className="mt-1.5" data-testid="issuer-name" /></div>
           <div><Label htmlFor="itax">{t("bill.issuerTaxId")}</Label><Input id="itax" value={s.issuer_tax_id || ""} onChange={(e) => setS({ ...s, issuer_tax_id: e.target.value })} className="mt-1.5" data-testid="issuer-tax-id" /></div>

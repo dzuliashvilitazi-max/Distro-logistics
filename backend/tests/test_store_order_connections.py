@@ -87,6 +87,24 @@ def test_approved_connection_uses_custom_price_not_client_price(order_client):
     assert stored["items"][0]["unit_price"] == 7.5
 
 
+def test_new_order_snapshots_supplier_commission_rate(order_client):
+    client, database = order_client
+    asyncio.run(database.store_distributor_connections.insert_one({
+        "id": "connection-rate", "store_id": "store-1", "distributor_id": "distributor-1",
+        "status": "APPROVED", "discount_percent": 0,
+    }))
+    asyncio.run(database.users.update_one({"id": "distributor-1"}, {"$set": {"platform_commission_rate": 4}}))
+    response = client.post("/api/orders", json=ORDER_BODY)
+    assert response.status_code == 200, response.text
+    order_id = response.json()["orders"][0]["id"]
+    created = asyncio.run(database.orders.find_one({"id": order_id}))
+    assert created["fee_value"] == 4
+    assert created["fee_source"] == "supplier"
+    assert created["service_fee"] == 1.5
+    asyncio.run(database.users.update_one({"id": "distributor-1"}, {"$set": {"platform_commission_rate": 9}}))
+    assert asyncio.run(database.orders.find_one({"id": order_id}))["fee_value"] == 4
+
+
 def test_active_store_offer_price_is_charged_and_regular_partner_price_is_listed(order_client):
     client, database = order_client
     asyncio.run(database.store_distributor_connections.insert_one({

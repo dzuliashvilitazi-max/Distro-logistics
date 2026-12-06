@@ -1740,6 +1740,27 @@ Object.assign(ru, {
   'orders.orderTotal': 'Полная сумма заказа',
 });
 Object.assign(en, {
+  'bill.individualRate': 'Individual commission (%)', 'bill.platformRate': 'Platform rate',
+  'bill.individualRateHint': 'Applies to new orders; leave blank to use the platform rate.',
+  'bill.generateSupplier': 'Generate distributor invoice',
+  'bill.resendInvoice': 'Send PDF', 'bill.invoiceSent': 'Invoice email sent.',
+  'bill.issuerConfirmationRequired': 'Enter and save the real issuer name, tax ID and valid IBAN before generating invoices.',
+});
+Object.assign(ka, {
+  'bill.individualRate': 'ინდივიდუალური საკომისიო (%)', 'bill.platformRate': 'საერთო განაკვეთი',
+  'bill.individualRateHint': 'მოქმედებს ახალ შეკვეთებზე; ცარიელი ველი იყენებს საერთო განაკვეთს.',
+  'bill.generateSupplier': 'დისტრიბუტორის ინვოისის გენერაცია',
+  'bill.resendInvoice': 'PDF-ის გაგზავნა', 'bill.invoiceSent': 'ინვოისი ელფოსტით გაიგზავნა.',
+  'bill.issuerConfirmationRequired': 'ინვოისების გენერაციამდე შეიყვანეთ და შეინახეთ ემიტენტის რეალური სახელი, საიდენტიფიკაციო ნომერი და სწორი IBAN.',
+});
+Object.assign(ru, {
+  'bill.individualRate': 'Индивидуальная комиссия (%)', 'bill.platformRate': 'Общая ставка',
+  'bill.individualRateHint': 'Применяется к новым заказам; пустое поле означает общую ставку.',
+  'bill.generateSupplier': 'Создать счет дистрибьютору',
+  'bill.resendInvoice': 'Отправить PDF', 'bill.invoiceSent': 'Счет отправлен по электронной почте.',
+  'bill.issuerConfirmationRequired': 'Перед созданием счетов введите и сохраните реальные реквизиты эмитента и действительный IBAN.',
+});
+Object.assign(en, {
   'adminOrders.search': 'Search by order number, store or distributor…',
   'adminOrders.filters': 'Filters', 'adminOrders.clear': 'Clear', 'adminOrders.all': 'All',
   'adminOrders.date': 'Order date', 'adminOrders.today': 'Today', 'adminOrders.yesterday': 'Yesterday',

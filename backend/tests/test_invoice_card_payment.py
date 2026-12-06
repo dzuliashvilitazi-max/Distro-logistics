@@ -21,6 +21,7 @@ INVOICE = {
     "id": "invoice-1", "invoice_no": "INV-1", "supplier_id": "supplier-1",
     "amount": 55.0, "currency": "GEL", "status": "pending",
     "payment_reference": "REF-INV-1",
+    "email_guard_version": 1,
     "due_date": (datetime.now(timezone.utc) + timedelta(days=4)).isoformat(),
     "created_at": datetime.now(timezone.utc).isoformat(),
 }
@@ -217,7 +218,7 @@ def test_due_soon_email_failure_is_not_recorded_as_sent(invoice_client, monkeypa
     asyncio.run(server.do_billing_check())
 
     invoice = asyncio.run(database.invoices.find_one({"id": "invoice-1"}))
-    assert invoice["due_soon_reminder_email_status"] == "failed"
+    assert invoice["due_soon_reminder_email_status"] == "uncertain"
     assert invoice["due_soon_reminder_email_attempted_at"]
     assert "due_soon_reminder_email_sent_at" not in invoice
 

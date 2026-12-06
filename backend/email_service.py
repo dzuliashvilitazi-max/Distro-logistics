@@ -105,7 +105,7 @@ def _assert_safe_email(subject: str, html: str) -> None:
 
 
 async def send_email(*, to: str, subject: str, html: str, attachments: list[dict] | None = None,
-                     ) -> str:
+                     idempotency_key: str | None = None) -> str:
     """Send HTML email via Resend; attachments use filename/content/content_type dictionaries."""
     _assert_safe_email(subject, html)
     api_key = os.environ.get("RESEND_API_KEY", "").strip()
@@ -125,19 +125,27 @@ async def send_email(*, to: str, subject: str, html: str, attachments: list[dict
             {"filename": item["filename"], "content": list(item["content"])}
             for item in attachments
         ]
-    await resend.Emails.send_async(params)
+    if idempotency_key:
+        await resend.Emails.send_async(params, {"idempotency_key": idempotency_key})
+    else:
+        await resend.Emails.send_async(params)
     return "resend"
 
 
 async def try_send_email_detailed(*, to: str, subject: str, html: str,
-                                  attachments: list[dict] | None = None) -> tuple[bool, str]:
+                                  attachments: list[dict] | None = None,
+                                  idempotency_key: str | None = None) -> tuple[bool, str]:
     """Returns (ok, reason). Logs the exact failure cause."""
     if not os.environ.get("RESEND_API_KEY", "").strip():
         reason = "ელფოსტა არ არის გამართული: მიუთითეთ RESEND_API_KEY backend-ის გარემოს ცვლადებში."
         logger.warning(reason)
         return False, reason
     try:
-        await send_email(to=to, subject=subject, html=html, attachments=attachments)
+        if idempotency_key:
+            await send_email(to=to, subject=subject, html=html, attachments=attachments,
+                             idempotency_key=idempotency_key)
+        else:
+            await send_email(to=to, subject=subject, html=html, attachments=attachments)
         logger.info("Email sent to %s via Resend: %s", to, subject)
         return True, ""
     except ResendError as error:
@@ -148,9 +156,12 @@ async def try_send_email_detailed(*, to: str, subject: str, html: str,
     return False, reason
 
 
-async def try_send_email(*, to: str, subject: str, html: str, attachments: list[dict] | None = None) -> bool:
+async def try_send_email(*, to: str, subject: str, html: str, attachments: list[dict] | None = None,
+                         idempotency_key: str | None = None) -> bool:
     """Non-raising wrapper for background/cron use. Logs and returns success flag."""
-    ok, _ = await try_send_email_detailed(to=to, subject=subject, html=html, attachments=attachments)
+    ok, _ = await try_send_email_detailed(
+        to=to, subject=subject, html=html, attachments=attachments, idempotency_key=idempotency_key,
+    )
     return ok
 
 

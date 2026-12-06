@@ -88,13 +88,21 @@ def test_checkout_records_full_order_amount_without_commission_payout(split_clie
 
 
 def test_delivered_orders_share_invoice_with_creation_time_rate_snapshots(split_client, monkeypatch):
+    from contextlib import asynccontextmanager
     client, database, _state = split_client
     active_rate = {"value": 3.0}
 
     async def get_active_settings():
-        return {"fee_type": "percent", "fee_value": active_rate["value"], "fee_payer": "supplier"}
+        return {"fee_type": "percent", "fee_value": active_rate["value"], "fee_payer": "supplier",
+                "issuer_confirmed": True, "issuer_name": "Test issuer",
+                "issuer_tax_id": "test-tax-id", "issuer_iban": "GE01ZZ0000000000000000"}
+
+    @asynccontextmanager
+    async def mock_billing_transaction():
+        yield None
 
     monkeypatch.setattr(server, "get_settings", get_active_settings)
+    monkeypatch.setattr(server, "_billing_transaction", mock_billing_transaction)
     stored_orders = []
     for payment_method in ("cash", "cash"):
         response = client.post("/api/orders", json={**BODY, "payment_method": payment_method})
@@ -131,7 +139,9 @@ def test_delivered_orders_share_invoice_with_creation_time_rate_snapshots(split_
     invoices = asyncio.run(database.invoices.find({"period": period}).to_list(10))
 
     assert len(generated) == len(invoices) == 2
-    invoiced_orders = [line for invoice in invoices for line in invoice["line_items"]]
+    invoiced_orders = asyncio.run(database.invoice_line_items.find({
+        "invoice_id": {"$in": [invoice["id"] for invoice in invoices]},
+    }).to_list(None))
     assert len(invoiced_orders) == len(ids) + 4
     actual_snapshots = {
         line["order_no"]: (line["payment_method"], line["commission_rate"])

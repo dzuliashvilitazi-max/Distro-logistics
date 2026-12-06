@@ -38,6 +38,15 @@ def test_supplier_custom_commission_override_is_ignored():
     assert server.compute_fee(200, resolved) == 6.0
 
 
+def test_explicit_supplier_rate_overrides_platform_for_new_order():
+    supplier = {"platform_commission_rate": 2.5}
+    resolved = server.resolve_commission(PLATFORM, {}, supplier)
+    assert resolved["fee_source"] == "supplier"
+    assert resolved["fee_payer"] == "supplier"
+    assert server.compute_fee(200, resolved) == 5.0
+    assert server.resolve_commission(PLATFORM, {}, {"platform_commission_rate": 0})["fee_value"] == 0
+
+
 def test_active_admin_rate_drives_new_order_commission():
     settings = {"fee_type": "percent", "fee_value": 7.5, "fee_payer": "supplier"}
     resolved = server.resolve_commission(settings, {"id": "store"}, {"id": "supplier"})
@@ -95,3 +104,39 @@ def test_admin_rate_change_is_audited_and_issuer_save_preserves_rate(monkeypatch
     after_issuer_change = asyncio.run(server.get_settings())
     assert after_issuer_change["fee_value"] == 7.5
     assert len(after_issuer_change["fee_history"]) == 1
+
+
+def test_issuer_must_be_confirmed_and_is_not_overwritten(monkeypatch):
+    database = AsyncMongoMockClient()["issuer_configuration_test"]
+    monkeypatch.setattr(server, "db", database)
+    admin = {"id": "admin", "name": "Admin"}
+    asyncio.run(database.settings.insert_one({
+        "id": "platform", "fee_type": "percent", "fee_value": 3,
+        "issuer_name": "Existing company", "issuer_tax_id": "existing-tax-id",
+        "issuer_iban": "GE01ZZ0000000000000000",
+    }))
+    with pytest.raises(server.HTTPException) as error:
+        asyncio.run(server.do_generate_invoices())
+    assert error.value.status_code == 409
+    assert asyncio.run(database.invoices.count_documents({})) == 0
+    settings = asyncio.run(server.get_settings())
+    assert settings["issuer_name"] == "Existing company"
+    asyncio.run(server.write_settings(server.SettingsIn(
+        issuer_name="Confirmed company", issuer_tax_id="confirmed-tax-id",
+        issuer_iban="GE01ZZ0000000000000000",
+    ), admin))
+    assert asyncio.run(server.get_settings())["issuer_confirmed"] is True
+    assert asyncio.run(server.do_generate_invoices()) == []
+    asyncio.run(server.write_settings(server.SettingsIn(issuer_name="Changed company"), admin))
+    assert asyncio.run(server.get_settings())["issuer_confirmed"] is False
+
+
+def test_invalid_issuer_iban_cannot_confirm(monkeypatch):
+    database = AsyncMongoMockClient()["invalid_issuer_configuration_test"]
+    monkeypatch.setattr(server, "db", database)
+    with pytest.raises(server.HTTPException) as error:
+        asyncio.run(server.write_settings(server.SettingsIn(
+            issuer_name="Company", issuer_tax_id="test-tax-id", issuer_iban="invalid",
+        ), {"id": "admin"}))
+    assert error.value.status_code == 422
+    assert asyncio.run(database.settings.find_one({"id": "platform"})) is None

@@ -16,6 +16,7 @@ import asyncio
 import copy
 import time
 import traceback
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone, timedelta
 from html import escape as html_escape
 from typing import Any, Dict, List, Optional
@@ -35,7 +36,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import DeleteOne, UpdateOne
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from pydantic import BaseModel, Field, EmailStr, ValidationError, field_validator, model_validator
 
 from seed import ensure_admin_account, purge_demo_accounts
@@ -402,7 +403,8 @@ def _decrypt_sensitive_fields(document: dict) -> dict:
 
 
 async def log_financial_event(action: str, actor: dict, entity: str, entity_id: str,
-                              before=None, after=None, status: Optional[str] = None, **extra) -> None:
+                              before=None, after=None, status: Optional[str] = None,
+                              session=None, **extra) -> None:
     """Append-only audit record; entries are never updated or deleted by the API."""
     action_lower = action.lower()
     event_status = status or (
@@ -410,12 +412,16 @@ async def log_financial_event(action: str, actor: dict, entity: str, entity_id: 
         else "pending" if "pending" in action_lower
         else "success"
     )
-    await financial_audit_logs.insert_one({
+    event = {
         "id": str(uuid.uuid4()), "action": action, "entity": entity, "entity_id": entity_id,
         "actor_id": (actor or {}).get("id"),
         "actor_name": (actor or {}).get("business_name") or (actor or {}).get("name", ""),
         "before": before, "after": after, "at": now_iso(), "status": event_status, **extra,
-    })
+    }
+    if session is None:
+        await financial_audit_logs.insert_one(event)
+    else:
+        await financial_audit_logs.insert_one(event, session=session)
 
 
 def bank_account_snapshot(supplier: Optional[dict]) -> dict:
@@ -1384,15 +1390,6 @@ async def get_settings() -> dict:
     if not isinstance(s.get("fee_history"), list):
         s["fee_history"] = []
         changed["fee_history"] = []
-    for k, v in {"issuer_name": "Distro Logistics LLC", "issuer_tax_id": "400123456",
-                 "issuer_iban": "GE00DL0000000000001234"}.items():
-        if s.get(k) != v:
-            s[k] = v
-            changed[k] = v
-        stored_value = _encrypt_sensitive_fields({"issuer_iban": s[k]})["issuer_iban"] if k == "issuer_iban" else s[k]
-        if stored_value != s[k]:
-            s[k] = stored_value
-            changed[k] = stored_value
     if changed:
         await db.settings.update_one({"id": "platform"}, {"$set": changed})
     return _decrypt_sensitive_fields(s)
@@ -1404,16 +1401,22 @@ def compute_fee(total: float, s: dict) -> float:
 
 
 def resolve_commission(settings: dict, store: Optional[dict], supplier: Optional[dict]) -> dict:
-    """Apply the fixed platform commission to the distributor, never the retailer."""
+    """Use an explicitly configured distributor rate, otherwise the platform rate."""
     try:
         rate = float(settings.get("fee_value", PLATFORM_FEE_PERCENT))
         if not 0 <= rate <= 100 or settings.get("fee_type", "percent") != "percent":
             rate = PLATFORM_FEE_PERCENT
     except (TypeError, ValueError):
         rate = PLATFORM_FEE_PERCENT
+    source = "platform"
+    if supplier and supplier.get("platform_commission_rate") is not None:
+        rate = float(supplier["platform_commission_rate"])
+        if not math.isfinite(rate) or not 0 <= rate <= 100:
+            raise HTTPException(500, "Distributor commission rate is invalid.")
+        source = "supplier"
     return {
         "fee_type": "percent", "fee_value": rate,
-        "fee_payer": "supplier", "fee_source": "platform",
+        "fee_payer": "supplier", "fee_source": source,
     }
 
 
@@ -4788,6 +4791,51 @@ async def _sync_bog_payment(payment: dict) -> str:
     return await _apply_bank_payment_result(payment, normalized_payment)
 
 
+async def _record_checkout_timeout(payment_id: str, gateway: str, retailer_id: str,
+                                   amount: float, orders: list, reserved_items: list) -> None:
+    pending_orders = [
+        {**order, "checkout_verification_required": True} for order in orders
+    ]
+    identity = {
+        "gateway": gateway, "retailer_id": retailer_id, "amount": amount,
+        "currency": "GEL", "order_ids": [order["id"] for order in pending_orders],
+        "orders": pending_orders, "reserved_items": reserved_items,
+    }
+    try:
+        await db.checkout_reconciliations.update_one(
+            {"_id": payment_id},
+            {"$setOnInsert": {
+                **identity, "status": "awaiting_bank_confirmation",
+                "orders_state": "pending", "created_at": now_iso(),
+            }},
+            upsert=True,
+        )
+        stored = await db.checkout_reconciliations.find_one({"_id": payment_id})
+        if not stored:
+            raise HTTPException(503, f"Checkout reconciliation could not be verified. Reference: {payment_id}")
+        if stored.get("status") != "awaiting_bank_confirmation" or any(
+            stored.get(key) != value for key, value in identity.items()
+        ):
+            raise HTTPException(409, f"Checkout reconciliation conflicts with an existing record. Reference: {payment_id}")
+        for order in pending_orders:
+            await db.orders.update_one(
+                {"_id": f"checkout:{order['id']}"},
+                {"$setOnInsert": order},
+                upsert=True,
+            )
+        result = await db.checkout_reconciliations.update_one(
+            {"_id": payment_id, "status": "awaiting_bank_confirmation"},
+            {"$set": {"orders_state": "stored", "updated_at": now_iso()}},
+        )
+        if result.matched_count != 1:
+            raise HTTPException(409, f"Checkout reconciliation changed concurrently. Reference: {payment_id}")
+    except PyMongoError as error:
+        logger.exception("Could not record checkout timeout; stock remains reserved for %s", payment_id)
+        raise HTTPException(
+            503, f"Could not save bank verification state; stock may remain reserved. Reference: {payment_id}",
+        ) from error
+
+
 async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, user: dict):
     platform_settings = await get_settings()
     if platform_settings.get("payment_provider") == "stripe":
@@ -4863,14 +4911,6 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
         raise HTTPException(403, f"Cannot place order: {names} is temporarily frozen.")
 
     settings = await get_settings()
-    reserved_items = await deduct_inventory(
-        [{"supplier_id": item.supplier_id, "product_id": item.product_id,
-          "warehouse_id": order_warehouses[item.supplier_id], "quantity": item.quantity}
-         for item in body.items],
-        sale_source="app",
-        out_of_stock_detail="Stock changed while starting checkout. Please review your cart.",
-    )
-
     payment_id = str(uuid.uuid4())
     order_documents = []
     store_owner = await db.users.find_one({"id": owner_id}, {"_id": 0}) or user
@@ -4918,6 +4958,14 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
     amount = moneylib.as_json(moneylib.total_sum(order.get("total") for order in order_documents))
     return_url = f"{frontend_url}/orders?payment_id={payment_id}&payment_gateway={gateway}"
 
+    reserved_items = await deduct_inventory(
+        [{"supplier_id": item.supplier_id, "product_id": item.product_id,
+          "warehouse_id": order_warehouses[item.supplier_id], "quantity": item.quantity}
+         for item in body.items],
+        sale_source="app",
+        out_of_stock_detail="Stock changed while starting checkout. Please review your cart.",
+    )
+
     try:
         if gateway == "tbc":
             pay_id, provider_response = await create_tbc_payment(
@@ -4956,6 +5004,14 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
             status="pending", amount=amount, currency="GEL", gateway=gateway,
         )
         return {"payment_id": payment_id, "redirect_url": approval_url}
+    except httpx.TimeoutException as error:
+        logger.warning("Bank checkout timed out; payment %s requires reconciliation", payment_id)
+        await _record_checkout_timeout(
+            payment_id, gateway, owner_id, amount, order_documents, reserved_items,
+        )
+        raise HTTPException(
+            503, f"Bank payment status is unknown; stock is reserved pending verification. Reference: {payment_id}",
+        ) from error
     except (httpx.HTTPError, TBCGatewayError, BOGGatewayError, KeyError, StopIteration) as error:
         for reserved in reserved_items:
             await release_product_stock(
@@ -9554,14 +9610,39 @@ async def delete_admin_user(uid: str, user: dict = Depends(require_role("admin")
 
 @api.put("/admin/users/{uid}/commission")
 async def set_user_commission(uid: str, body: CommissionIn, user: dict = Depends(require_role("admin"))):
-    target = await db.users.find_one({"id": uid}, {"_id": 0, "role": 1})
-    if not target or target.get("role") != "supplier":
-        raise HTTPException(404, "მომხმარებელი ვერ მოიძებნა.")
     if body.enabled and (body.customCommissionType != "percent"
-                         or body.customCommissionValue != PLATFORM_FEE_PERCENT
+                         or body.customCommissionValue is None
+                         or not math.isfinite(body.customCommissionValue)
+                         or body.customCommissionValue > 100
                          or body.commissionPayer not in (None, "supplier")):
-        raise HTTPException(409, "დისტრიბუტორის საკომისიო ფიქსირებულია: 3%, იხდის დისტრიბუტორი.")
-    return {"ok": True, "fee_type": "percent", "fee_value": PLATFORM_FEE_PERCENT, "fee_payer": "supplier"}
+        raise HTTPException(422, "Commission must be a percentage from 0 to 100, paid by the distributor.")
+    rate = moneylib.as_json(moneylib.q(body.customCommissionValue)) if body.enabled else None
+    if audit_db is not None:
+        raise HTTPException(503, "Commission rate changes require a transactional audit in the main database.")
+    try:
+        async with await client.start_session() as session:
+            async with session.start_transaction():
+                target = await db.users.find_one(
+                    {"id": uid, "role": "supplier"},
+                    {"_id": 0, "platform_commission_rate": 1}, session=session,
+                )
+                if not target:
+                    raise HTTPException(404, "მომხმარებელი ვერ მოიძებნა.")
+                change = {"previous_rate": target.get("platform_commission_rate"), "rate": rate,
+                          "changed_at": now_iso(), "changed_by": user["id"], "changed_by_name": user.get("name", "")}
+                result = await db.users.update_one({"id": uid, "role": "supplier"}, {
+                    "$set": {"platform_commission_rate": rate}, "$push": {"platform_commission_history": change},
+                }, session=session)
+                if result.matched_count != 1:
+                    raise HTTPException(409, "Supplier changed concurrently; refresh and retry.")
+                await log_financial_event(
+                    "supplier_commission_rate_changed", user, "supplier", uid,
+                    before={"rate": change["previous_rate"]}, after={"rate": rate}, session=session,
+                )
+    except PyMongoError as error:
+        logger.exception("Could not save supplier commission change and audit for %s", uid)
+        raise HTTPException(503, "Commission update could not be confirmed; refresh and check the audit log.") from error
+    return {"ok": True, "fee_type": "percent", "fee_value": rate, "fee_payer": "supplier"}
 
 
 @api.put("/admin/users/{uid}/status")
@@ -10868,6 +10949,16 @@ async def write_settings(body: SettingsIn, user: dict = Depends(require_role("ad
         raise HTTPException(400, "Commission is charged to distributors only.")
     if body.payment_provider is not None and body.payment_provider not in ("tbc", "bog", "stripe"):
         raise HTTPException(400, "Invalid payment provider")
+    issuer_fields = (body.issuer_name, body.issuer_tax_id, body.issuer_iban)
+    issuer_changed = any(value is not None for value in issuer_fields)
+    issuer_confirmed = False
+    if issuer_changed and all(value is not None for value in issuer_fields):
+        if not body.issuer_name.strip() or not body.issuer_tax_id.strip():
+            raise HTTPException(422, "Issuer name and tax ID are required.")
+        body.issuer_iban = _validate_iban(body.issuer_iban)
+        body.issuer_name = body.issuer_name.strip()
+        body.issuer_tax_id = body.issuer_tax_id.strip()
+        issuer_confirmed = True
     current = await db.settings.find_one({"id": "platform"}, {"_id": 0}) or {}
     current_rate = current.get("fee_value", PLATFORM_FEE_PERCENT)
     if current.get("fee_type") != "percent":
@@ -10886,6 +10977,8 @@ async def write_settings(body: SettingsIn, user: dict = Depends(require_role("ad
         "fee_type": "percent", "fee_value": new_rate, "fee_payer": "supplier",
         "fee_rate_source": rate_source, "fee_history": history[-100:],
     }
+    if issuer_changed:
+        upd["issuer_confirmed"] = issuer_confirmed
     for k in ("issuer_name", "issuer_tax_id", "issuer_iban",
               "billing_overdue_limit", "billing_overdue_days", "billing_reminder_days",
               "payment_provider"):
@@ -11255,8 +11348,7 @@ async def smart_category_details_for(
     return await ensure_category_name(detected), None
 
 # ---------- commission billing & financials ----------
-ISSUER_DEFAULTS = {"issuer_name": "Distro Logistics LLC", "issuer_tax_id": "400123456",
-                   "issuer_iban": "GE00DL0000000000001234"}
+ISSUER_FIELDS = ("issuer_name", "issuer_tax_id", "issuer_iban")
 
 
 def _month_bounds(year, month):
@@ -11314,7 +11406,7 @@ async def _record_commission_credit(
     return await ledger.find_one({"id": transaction_id}, {"_id": 0})
 
 
-async def _record_commission_accrual(order: dict, invoice_id: str, period: str, amount) -> None:
+async def _record_commission_accrual(order: dict, invoice_id: str, period: str, amount, session=None) -> None:
     amount = moneylib.q(amount)
     if amount <= 0:
         return
@@ -11329,7 +11421,17 @@ async def _record_commission_accrual(order: dict, invoice_id: str, period: str, 
         "amount": moneylib.as_json(amount), "remaining_amount": 0.0,
         "currency": "GEL", "created_at": now_iso(),
     }
-    await ledger.update_one({"id": transaction["id"]}, {"$setOnInsert": transaction}, upsert=True)
+    result = await ledger.update_one({"id": transaction["id"]}, {"$setOnInsert": transaction},
+                                     upsert=True, session=session)
+    if result.upserted_id is None:
+        raise HTTPException(409, "Commission has already been invoiced; refresh and retry.")
+
+
+@asynccontextmanager
+async def _billing_transaction():
+    async with await client.start_session() as session:
+        async with session.start_transaction():
+            yield session
 
 
 def order_commission(o):
@@ -11385,12 +11487,72 @@ def invoice_payment_link(invoice_id: str) -> str:
     return f"{base}{separator}invoice_id={invoice_id}"
 
 
+async def _invoice_with_line_items(invoice: dict) -> dict:
+    if invoice.get("line_storage") != "separate":
+        return invoice
+    lines = await db.invoice_line_items.find(
+        {"invoice_id": invoice["id"]}, {"_id": 0, "invoice_id": 0, "position": 0},
+    ).sort("position", 1).to_list(None)
+    if len(lines) != invoice.get("line_item_count"):
+        raise HTTPException(503, "Invoice line items are incomplete; contact support.")
+    return {**invoice, "line_items": lines}
+
+
+async def _claim_invoice_email(invoice_id: str, kind: str) -> str:
+    invoice = await db.invoices.find_one(
+        {"id": invoice_id},
+        {"_id": 0, "email_guard_version": 1, "invoice_email_status": 1, "due_soon_reminder_email_status": 1},
+    )
+    if invoice is None:
+        raise HTTPException(404, "Invoice not found.")
+    if invoice.get("email_guard_version") != 1:
+        raise HTTPException(409, "Legacy invoice email history is unknown; check the email provider.")
+    if kind == "invoice" and invoice.get("invoice_email_status") not in {"pending", "no_recipient"}:
+        raise HTTPException(409, "Invoice email was sent or its delivery is uncertain; check the email provider.")
+    if kind == "due_soon_reminder" and invoice.get("due_soon_reminder_email_status") in {
+        "sent", "failed", "uncertain", "sending",
+    }:
+        raise HTTPException(409, "Invoice reminder was attempted; check the email provider.")
+    event = f"{kind}:{invoice_id}"
+    if kind in {"overdue_reminder", "manual_reminder"}:
+        event += f":{datetime.now(timezone.utc).date().isoformat()}"
+    event_id = hashlib.sha256(event.encode("utf-8")).hexdigest()
+    try:
+        await db.invoice_email_attempts.insert_one({
+            "_id": event_id, "invoice_id": invoice_id, "kind": kind,
+            "status": "sending", "created_at": now_iso(),
+        })
+    except DuplicateKeyError as error:
+        raise HTTPException(
+            409, "This email was already attempted; check the provider before taking further action.",
+        ) from error
+    return event_id
+
+
 async def _send_invoice_email_notice(invoice_id: str, to: str, subject: str,
-                                    html: str, kind: str) -> bool:
-    sent = await try_send_email(to=to, subject=subject, html=html)
+                                    html: str, kind: str, pdf_invoice: Optional[dict] = None) -> bool:
+    attachments = None
+    if pdf_invoice is not None:
+        try:
+            pdf = await asyncio.to_thread(build_invoice_pdf, pdf_invoice)
+        except Exception:
+            logger.exception("Could not render invoice PDF for email, invoice %s", invoice_id)
+            raise HTTPException(503, "Invoice PDF could not be generated.")
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pdf_invoice.get("invoice_no") or invoice_id))
+        attachments = [{
+            "filename": f"{safe_name}.pdf", "content": pdf, "content_type": "application/pdf",
+        }]
+    event_id = await _claim_invoice_email(invoice_id, kind)
+    sent = await try_send_email(
+        to=to, subject=subject, html=html, attachments=attachments,
+        idempotency_key=f"invoice-email/{event_id}",
+    )
     attempted_at = now_iso()
+    await db.invoice_email_attempts.update_one({"_id": event_id}, {"$set": {
+        "status": "sent" if sent else "uncertain", "completed_at": attempted_at,
+    }})
     fields = {
-        f"{kind}_email_status": "sent" if sent else "failed",
+        f"{kind}_email_status": "sent" if sent else "uncertain",
         f"{kind}_email_attempted_at": attempted_at,
     }
     if sent:
@@ -11399,36 +11561,55 @@ async def _send_invoice_email_notice(invoice_id: str, to: str, subject: str,
     return sent
 
 
-async def do_generate_invoices(period=None):
+async def do_generate_invoices(period=None, supplier_id=None):
     settings = await get_settings()
-    issuer = {k: settings.get(k, ISSUER_DEFAULTS[k]) for k in ISSUER_DEFAULTS}
+    if not settings.get("issuer_confirmed") or any(not settings.get(k) for k in ISSUER_FIELDS):
+        raise HTTPException(409, "Configure and confirm the invoice issuer details in admin settings first.")
+    _validate_iban(settings["issuer_iban"])
+    issuer = {k: settings[k] for k in ISSUER_FIELDS}
     now = datetime.now(timezone.utc)
-    if period:
+    if supplier_id and period:
+        raise HTTPException(400, "A supplier invoice cannot specify a billing month.")
+    if supplier_id:
+        platform_now = now.astimezone(moneylib.PLATFORM_TZ)
+        y, m = platform_now.year, platform_now.month
+    elif period:
         y, m = int(period[:4]), int(period[5:7])
     else:
         y, m = _prev_month(now.astimezone(moneylib.PLATFORM_TZ))
     start, nxt, label, period_str = _month_bounds(y, m)
+    if supplier_id:
+        label = "დაგროვილი შეკვეთები"
     issue_dt = now
     due_dt = issue_dt + timedelta(days=5)
     created = []
     email_jobs = []
-    suppliers = await db.users.find({"role": "supplier"}, {"_id": 0, "password_hash": 0}).to_list(1000)
+    supplier_query = {"role": "supplier"}
+    if supplier_id:
+        supplier_query["id"] = supplier_id
+    suppliers = await db.users.find(supplier_query, {"_id": 0, "password_hash": 0}).to_list(None)
+    if supplier_id and not suppliers:
+        raise HTTPException(404, "Distributor not found.")
     already_invoiced = {
-        i["supplier_id"] async for i in db.invoices.find({"period": period_str}, {"_id": 0, "supplier_id": 1})
+        i["supplier_id"] async for i in db.invoices.find(
+            {"period": period_str, "generation_type": {"$ne": "manual"}}, {"_id": 0, "supplier_id": 1}
+        )
     }
     for sup in suppliers:
-        if sup["id"] in already_invoiced:
+        if not supplier_id and sup["id"] in already_invoiced:
             continue
-        orders = await db.orders.find({"supplier_id": sup["id"], "status": "Delivered",
-            "external_order": {"$ne": True},
-            "delivered_at": {"$gte": start.isoformat(), "$lt": nxt.isoformat()}}, {"_id": 0}).to_list(5000)
-        orders = [o for o in orders if not o.get("invoice_id") and not o.get("commission_settled")]
-        orders = [o for o in orders if moneylib.order_fee(o) > 0]
+        order_query = {"supplier_id": sup["id"], "status": "Delivered", "external_order": {"$ne": True}}
+        if not supplier_id:
+            order_query["delivered_at"] = {"$gte": start.isoformat(), "$lt": nxt.isoformat()}
+        orders = []
+        async for order in db.orders.find(order_query, {"_id": 0}).batch_size(200):
+            if not order.get("invoice_id") and not order.get("commission_settled") and moneylib.order_fee(order) > 0:
+                orders.append(order)
         ledger = getattr(db, "commission_ledger", None)
         credits = await ledger.find({
             "supplier_id": sup["id"], "type": "credit", "settlement_status": "pending",
             "available_period": {"$lte": period_str},
-        }, {"_id": 0}).sort("created_at", 1).to_list(5000) if ledger is not None else []
+        }, {"_id": 0}).sort("created_at", 1).to_list(None) if ledger is not None else []
         if not orders:
             continue
         line_items, amount, sales, returned_sales = [], moneylib.ZERO, moneylib.ZERO, moneylib.ZERO
@@ -11471,11 +11652,13 @@ async def do_generate_invoices(period=None):
             credit_to_apply -= credit_amount
         amount = max(moneylib.ZERO, accrued_amount - applied_credit)
         iid = str(uuid.uuid4())
-        inv = {"id": iid, "invoice_no": f"INV-{period_str.replace('-', '')}-{iid[:4].upper()}",
+        inv = {"id": iid, "invoice_no": f"INV-{period_str.replace('-', '')}-{iid.replace('-', '').upper()}",
+               "generation_type": "manual" if supplier_id else "monthly",
                "supplier_id": sup["id"], "supplier_name": sup.get("business_name", ""),
                "supplier_tax_id": sup.get("identification_number", ""), "supplier_email": sup.get("email", ""),
                "period": period_str, "period_label": label,
                "line_items": line_items, "order_count": len(orders),
+               "line_storage": "separate", "line_item_count": len(line_items),
                "total_sales": moneylib.as_json(sales), "returned_sales": moneylib.as_json(returned_sales),
                "commissionable_sales": moneylib.as_json(sales - returned_sales),
                "gross_commission": moneylib.as_json(accrued_amount),
@@ -11488,30 +11671,50 @@ async def do_generate_invoices(period=None):
                "payment_link": invoice_payment_link(iid), "payment_reference": iid,
                "payment_reference_normalized": iid.casefold(),
                "due_date": due_dt.isoformat(), "due_label": _fmt(due_dt),
+               "email_guard_version": 1,
                "invoice_email_status": "pending" if sup.get("email") else "no_recipient",
                **issuer, "created_at": now_iso()}
-        await db.invoices.insert_one(_encrypt_sensitive_fields(inv))
-        await db.orders.update_many({"id": {"$in": [o["id"] for o in orders]}}, {"$set": {"invoice_id": iid}})
-        for order in orders:
-            await _record_commission_accrual(order, iid, period_str, moneylib.order_fee(order))
-        for credit, credit_amount, remaining_credit in applied_credit_rows:
-            await ledger.update_one({"id": credit["id"], "settlement_status": "pending"}, {"$set": {
-                "remaining_amount": moneylib.as_json(remaining_credit),
-                "settlement_status": "applied" if remaining_credit <= 0 else "pending",
-                "applied_invoice_id": iid,
-                "applied_amount": moneylib.as_json(credit_amount),
-                "updated_at": now_iso(),
-            }})
+        async with _billing_transaction() as session:
+            for order in orders:
+                order_filter = {
+                    "id": order["id"], "supplier_id": sup["id"], "status": "Delivered",
+                    "external_order": {"$ne": True}, "invoice_id": {"$in": [None, ""]},
+                    "commission_settled": {"$ne": True},
+                    "updated_at": order["updated_at"] if "updated_at" in order else {"$exists": False},
+                }
+                result = await db.orders.update_one(order_filter, {"$set": {"invoice_id": iid}}, session=session)
+                if result.modified_count != 1:
+                    raise HTTPException(409, "An order changed or was invoiced concurrently; refresh and retry.")
+                await _record_commission_accrual(order, iid, period_str, moneylib.order_fee(order), session=session)
+            for credit, credit_amount, remaining_credit in applied_credit_rows:
+                credit_filter = {"id": credit["id"], "settlement_status": "pending",
+                                 "remaining_amount": credit["remaining_amount"] if "remaining_amount" in credit else {"$exists": False}}
+                result = await ledger.update_one(credit_filter, {"$set": {
+                    "remaining_amount": moneylib.as_json(remaining_credit),
+                    "settlement_status": "applied" if remaining_credit <= 0 else "pending",
+                    "applied_invoice_id": iid,
+                    "applied_amount": moneylib.as_json(credit_amount),
+                    "updated_at": now_iso(),
+                }}, session=session)
+                if result.modified_count != 1:
+                    raise HTTPException(409, "A commission credit changed; refresh and retry.")
+            for start_index in range(0, len(line_items), 200):
+                await db.invoice_line_items.insert_many([
+                    {"invoice_id": iid, "position": position, **line_items[position]}
+                    for position in range(start_index, min(start_index + 200, len(line_items)))
+                ], session=session)
+            invoice_document = {key: value for key, value in inv.items() if key != "line_items"}
+            await db.invoices.insert_one(_encrypt_sensitive_fields(invoice_document), session=session)
         await notify(
             sup["id"],
             f"გამოიწერა საკომისიოს ახალი ინვოისი №{inv['invoice_no']} ({label}) — "
             f"₾{inv['amount']:.2f}; გადახდის ვადა: {inv['due_label']}.",
-            "billing", invoice_id=iid,
+            "billing", invoice_id=iid, notification_id=f"invoice-issued-{iid}",
         )
         if sup.get("email"):
             email_jobs.append(_send_invoice_email_notice(
                 iid, sup["email"], f"Your Distro Logistics commission invoice {inv['invoice_no']}",
-                invoice_email_html(inv), "invoice",
+                invoice_email_html(inv), "invoice", pdf_invoice=inv,
             ))
         created.append(inv["invoice_no"])
     await _gather_limited(email_jobs)
@@ -11563,11 +11766,17 @@ async def do_billing_check():
             email_status = "no_recipient"
             if sup and sup.get("email"):
                 email_invoice = _decrypt_sensitive_fields(inv)
-                email_sent = await _send_invoice_email_notice(
-                    inv["id"], sup["email"], f"Overdue: commission invoice {inv['invoice_no']}",
-                    reminder_email_html(email_invoice), "overdue_reminder",
-                )
-                email_status = "sent" if email_sent else "failed"
+                try:
+                    email_sent = await _send_invoice_email_notice(
+                        inv["id"], sup["email"], f"Overdue: commission invoice {inv['invoice_no']}",
+                        reminder_email_html(email_invoice), "overdue_reminder",
+                    )
+                except HTTPException as error:
+                    if error.status_code != 409:
+                        raise
+                    logger.warning("Invoice reminder already attempted; check provider: %s", inv["id"])
+                    continue
+                email_status = "sent" if email_sent else "uncertain"
             await notify(
                 inv["supplier_id"],
                 f"ინვოისი №{inv['invoice_no']} ვადაგადაცილებულია. გადახდამდე ახალი შეკვეთების მიღება შეიძლება შეჩერდეს.",
@@ -11589,12 +11798,18 @@ async def do_billing_check():
                 sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
             email_status = "no_recipient"
             if sup and sup.get("email"):
-                email_invoice = _decrypt_sensitive_fields(inv)
-                email_sent = await _send_invoice_email_notice(
-                    inv["id"], sup["email"], f"Payment due soon: invoice {inv['invoice_no']}",
-                    invoice_email_html(email_invoice), "due_soon_reminder",
-                )
-                email_status = "sent" if email_sent else "failed"
+                email_invoice = await _invoice_with_line_items(_decrypt_sensitive_fields(inv))
+                try:
+                    email_sent = await _send_invoice_email_notice(
+                        inv["id"], sup["email"], f"Payment due soon: invoice {inv['invoice_no']}",
+                        invoice_email_html(email_invoice), "due_soon_reminder",
+                    )
+                except HTTPException as error:
+                    if error.status_code != 409:
+                        raise
+                    logger.warning("Invoice reminder already attempted; check provider: %s", inv["id"])
+                    continue
+                email_status = "sent" if email_sent else "uncertain"
             await notify(
                 inv["supplier_id"],
                 f"ინვოისის №{inv['invoice_no']} გადახდის ვადა უახლოვდება: {inv['due_label']} (₾{inv['amount']:.2f}).",
@@ -11617,7 +11832,10 @@ async def billing_scheduler_loop():
         try:
             now = datetime.now(timezone.utc)
             if now.day == 1:
-                await do_generate_invoices()
+                try:
+                    await do_generate_invoices()
+                except Exception:
+                    logger.exception("Scheduled invoice generation failed")
             await do_billing_check()
         except asyncio.CancelledError:
             raise
@@ -11650,7 +11868,7 @@ async def list_invoices(
         q.update({"status": {"$ne": "paid"}, "due_date": {"$gte": now_iso_value}})
     size, skip = _page(limit, offset, 2000)
     response.headers["X-Total-Count"] = str(await db.invoices.count_documents(q))
-    invs = await db.invoices.find(q, {"_id": 0}).sort("created_at", -1).skip(skip).limit(size).to_list(size)
+    invs = await db.invoices.find(q, {"_id": 0, "line_items": 0}).sort("created_at", -1).skip(skip).limit(size).to_list(size)
     for i in invs:
         i.update(_decrypt_sensitive_fields(i))
         i["effective_status"] = effective_status(i)
@@ -11665,18 +11883,28 @@ async def supplier_billing_summary(user: dict = Depends(require_role("supplier")
     supplier_id = supplier_owner_id(user)
     now = datetime.now(timezone.utc).astimezone(moneylib.PLATFORM_TZ)
     start, nxt, label, _period = _month_bounds(now.year, now.month)
-    orders = await db.orders.find({
+    orders = db.orders.find({
         "supplier_id": supplier_id, "status": "Delivered", "external_order": {"$ne": True},
         "delivered_at": {"$gte": start.isoformat(), "$lt": nxt.isoformat()},
     }, {"_id": 0, "total": 1, "commission_amount": 1, "service_fee": 1,
-        "commission_status": 1, "items": 1}).to_list(10000)
-    invoices = await db.invoices.find({"supplier_id": supplier_id}, {"_id": 0, "amount": 1, "status": 1, "due_date": 1}).to_list(5000)
-    paid = [invoice for invoice in invoices if invoice.get("status") == "paid"]
-    unpaid = [invoice for invoice in invoices if invoice.get("status") != "paid"]
-    current_period_sales = moneylib.total_sum(moneylib.order_net_total(order) for order in orders)
-    accrued = moneylib.total_sum(moneylib.order_fee(order) for order in orders)
-    outstanding = moneylib.total_sum(invoice.get("amount", 0) for invoice in unpaid)
-    collected = moneylib.total_sum(invoice.get("amount", 0) for invoice in paid)
+        "commission_rate": 1, "fee_value": 1, "source": 1, "commission_status": 1,
+        "invoice_id": 1, "commission_settled": 1, "items": 1})
+    current_period_sales = accrued = moneylib.ZERO
+    async for order in orders:
+        current_period_sales += moneylib.order_net_total(order)
+        if not order.get("invoice_id") and not order.get("commission_settled"):
+            accrued += moneylib.order_fee(order)
+    outstanding = collected = moneylib.ZERO
+    unpaid_count = paid_count = 0
+    invoices = db.invoices.find({"supplier_id": supplier_id}, {"_id": 0, "amount": 1, "status": 1})
+    async for invoice in invoices:
+        amount = moneylib.q(invoice.get("amount", 0))
+        if invoice.get("status") == "paid":
+            collected += amount
+            paid_count += 1
+        else:
+            outstanding += amount
+            unpaid_count += 1
     return {
         "period_label": label,
         "current_period_sales": moneylib.as_json(current_period_sales),
@@ -11684,7 +11912,7 @@ async def supplier_billing_summary(user: dict = Depends(require_role("supplier")
         "unpaid_invoice_total": moneylib.as_json(outstanding),
         "payable_total": moneylib.as_json(outstanding + accrued),
         "paid_commission_total": moneylib.as_json(collected),
-        "unpaid_invoice_count": len(unpaid), "paid_invoice_count": len(paid),
+        "unpaid_invoice_count": unpaid_count, "paid_invoice_count": paid_count,
     }
 
 
@@ -12004,6 +12232,47 @@ async def bank_payment_webhook(request: Request):
     return result or {"ok": True, "updated": False, "order_id": order["id"], "duplicate": True}
 
 
+@api.get("/invoices/{iid}/lines")
+async def invoice_lines(
+    iid: str, limit: int = Query(100, ge=1, le=200), skip: int = Query(0, ge=0),
+    user: dict = Depends(get_current_user),
+):
+    invoice = await db.invoices.find_one({"id": iid}, {"_id": 0, "supplier_id": 1,
+        "line_storage": 1, "line_item_count": 1})
+    if not invoice:
+        raise HTTPException(404, "Invoice not found.")
+    if user.get("role") == "supplier":
+        if user.get("supplier_access_role") == "branch_manager" or invoice["supplier_id"] != supplier_owner_id(user):
+            raise HTTPException(404, "Invoice not found.")
+    elif user.get("role") != "admin":
+        raise HTTPException(403, "Not allowed.")
+    if invoice.get("line_storage") == "separate":
+        total = invoice.get("line_item_count")
+        if not isinstance(total, int) or total < 0:
+            raise HTTPException(503, "Invoice line item count is invalid; contact support.")
+        lines = await db.invoice_line_items.find(
+            {"invoice_id": iid}, {"_id": 0, "invoice_id": 0, "position": 0},
+        ).sort("position", 1).skip(skip).limit(limit).to_list(limit)
+        if len(lines) != min(limit, max(0, total - skip)):
+            raise HTTPException(503, "Invoice line items are incomplete; contact support.")
+    else:
+        legacy = await db.invoices.aggregate([
+            {"$match": {"id": iid}},
+            {"$project": {
+                "_id": 0,
+                "line_type": {"$type": "$line_items"},
+                "total": {"$cond": [{"$isArray": "$line_items"}, {"$size": "$line_items"}, 0]},
+                "items": {"$cond": [{"$isArray": "$line_items"}, {"$slice": ["$line_items", skip, limit]}, []]},
+            }},
+        ]).to_list(1)
+        if not legacy:
+            raise HTTPException(404, "Invoice not found.")
+        if legacy[0]["line_type"] not in ("array", "missing"):
+            raise HTTPException(503, "Invoice line items are invalid; contact support.")
+        total, lines = legacy[0]["total"], legacy[0]["items"]
+    return {"items": lines, "total": total, "limit": limit, "skip": skip}
+
+
 @api.get("/invoices/{iid}/pdf")
 async def invoice_pdf(iid: str, user: dict = Depends(get_current_user)):
     inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
@@ -12016,7 +12285,7 @@ async def invoice_pdf(iid: str, user: dict = Depends(get_current_user)):
         or inv["supplier_id"] != supplier_owner_id(user)
     ):
         raise HTTPException(404, "Invoice not found")
-    pdf_invoice = _decrypt_sensitive_fields(inv)
+    pdf_invoice = await _invoice_with_line_items(_decrypt_sensitive_fields(inv))
     pdf_invoice["effective_status"] = effective_status(pdf_invoice)
     pdf = build_invoice_pdf(pdf_invoice)
     filename = re.sub(r"[^A-Za-z0-9._-]+", "_", str(inv.get("invoice_no") or iid))
@@ -12040,15 +12309,39 @@ async def remind_invoice(iid: str, user: dict = Depends(require_role("admin"))):
     if not inv:
         raise HTTPException(404, "Invoice not found")
     sup = await db.users.find_one({"id": inv["supplier_id"]}, {"_id": 0})
-    sent = False
-    if sup and sup.get("email"):
-        sent = await try_send_email(to=sup["email"], subject=f"Reminder: commission invoice {inv['invoice_no']}",
-                                    html=reminder_email_html(inv))
+    if not sup or not sup.get("email"):
+        raise HTTPException(409, "Distributor has no email address.")
+    sent = await _send_invoice_email_notice(
+        iid, sup["email"], f"Reminder: commission invoice {inv['invoice_no']}",
+        reminder_email_html(_decrypt_sensitive_fields(inv)), "manual_reminder",
+    )
+    if not sent:
+        raise HTTPException(503, "Reminder delivery is uncertain; check the email provider.")
     await notify(
         inv["supplier_id"], f"ინვოისის №{inv['invoice_no']} გადახდის შეხსენება გამოგეგზავნათ.",
         "billing", invoice_id=iid,
+        notification_id=f"invoice-manual-reminder-{iid}-{datetime.now(timezone.utc).date().isoformat()}",
     )
-    return {"sent": sent, "email": sup.get("email") if sup else ""}
+    return {"sent": sent, "email": sup["email"]}
+
+
+@api.post("/admin/invoices/{iid}/send")
+async def resend_commission_invoice(iid: str, user: dict = Depends(require_role("admin"))):
+    stored = await db.invoices.find_one({"id": iid}, {"_id": 0})
+    if not stored:
+        raise HTTPException(404, "Invoice not found.")
+    supplier = await db.users.find_one({"id": stored["supplier_id"]}, {"_id": 0, "email": 1})
+    if not supplier or not supplier.get("email"):
+        raise HTTPException(409, "Distributor has no email address.")
+    invoice = await _invoice_with_line_items(_decrypt_sensitive_fields(stored))
+    sent = await _send_invoice_email_notice(
+        iid, supplier["email"], f"Your Distro Logistics commission invoice {invoice['invoice_no']}",
+        invoice_email_html(invoice), "invoice", pdf_invoice=invoice,
+    )
+    if not sent:
+        raise HTTPException(503, "Invoice email delivery is uncertain; check the email provider.")
+    await log_financial_event("invoice_sent", user, "invoice", iid, after={"supplier_id": invoice["supplier_id"]})
+    return {"sent": True}
 
 
 @api.post("/admin/invoices/generate")
@@ -12063,6 +12356,14 @@ async def admin_generate_invoices(
     return {"created": created, "count": len(created)}
 
 
+@api.post("/admin/suppliers/{supplier_id}/invoices/generate")
+async def admin_generate_supplier_invoice(
+    supplier_id: str, user: dict = Depends(require_role("admin")),
+):
+    created = await do_generate_invoices(supplier_id=supplier_id)
+    return {"created": created, "count": len(created)}
+
+
 @api.get("/admin/financials")
 async def admin_financials(user: dict = Depends(require_role("admin"))):
     now = datetime.now(timezone.utc)
@@ -12070,7 +12371,9 @@ async def admin_financials(user: dict = Depends(require_role("admin"))):
     cs, cn, clabel, _ = _month_bounds(platform_now.year, platform_now.month)
     window = {"$gte": cs.isoformat(), "$lt": cn.isoformat()}
     commission_fields = {"_id": 0, "supplier_id": 1, "total": 1, "commission_amount": 1, "service_fee": 1,
-                         "invoice_id": 1, "commission_settled": 1, "paid_at_checkout": 1}
+                         "commission_rate": 1, "fee_value": 1, "source": 1, "status": 1,
+                         "commission_status": 1, "items": 1, "invoice_id": 1,
+                         "commission_settled": 1, "paid_at_checkout": 1}
     # Three batched queries instead of two queries per supplier.
     suppliers, invs_all, cur_all, chk_all = await asyncio.gather(
         db.users.find({"role": "supplier"}, {"_id": 0, "password_hash": 0}).to_list(1000),
@@ -12107,6 +12410,7 @@ async def admin_financials(user: dict = Depends(require_role("admin"))):
         tot_collected += collected
         rows.append({"supplier_id": sup["id"], "supplier_name": sup.get("business_name", ""),
                      "email": sup.get("email", ""), "tax_id": sup.get("identification_number", ""),
+                     "platform_commission_rate": sup.get("platform_commission_rate"),
                      "frozen": bool(sup.get("billing_frozen")), "month_sales": moneylib.as_json(month_sales),
                      "accrued_commission": moneylib.as_json(accrued),
                      "checkout_collected": moneylib.as_json(checkout_collected),
@@ -12577,7 +12881,6 @@ async def ensure_startup_indexes():
         ("bank_payments.id", db.bank_payments.create_index("id", unique=True)),
         ("bank_payments.pay_id", db.bank_payments.create_index("pay_id", unique=True)),
         ("product_returns.id", db.product_returns.create_index("id", unique=True)),
-        ("commission_ledger.id", db.commission_ledger.create_index("id", unique=True)),
         ("commission_ledger.pending", db.commission_ledger.create_index(
             [("supplier_id", 1), ("settlement_status", 1), ("available_period", 1)])),
         ("product_returns.supplier_status", db.product_returns.create_index([("supplier_id", 1), ("status", 1), ("created_at", -1)])),
@@ -12763,6 +13066,10 @@ async def startup():
     await web_push.get_vapid(db)
     await migrate_sensitive_fields()
     await clear_simulated_payment_cards()
+    await db.commission_ledger.create_index("id", unique=True)
+    await db.invoices.create_index("invoice_no", unique=True, sparse=True)
+    await db.invoice_line_items.create_index([("invoice_id", 1), ("position", 1)], unique=True)
+    await db.notifications.create_index("id", unique=True)
     await db.invoices.create_index("payment_reference_normalized", unique=True, sparse=True)
     await db.invoice_bank_transactions.create_index("transaction_id", unique=True)
     await db.users.create_index("email", unique=True)

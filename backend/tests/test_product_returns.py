@@ -180,18 +180,26 @@ def test_pending_return_credit_is_applied_to_next_commission_invoice(
     }))
 
     async def fixed_settings():
-        return {key: value for key, value in server.ISSUER_DEFAULTS.items()}
+        return {"issuer_name": "Test issuer", "issuer_tax_id": "test-tax-id",
+                "issuer_iban": "GE01ZZ0000000000000000", "issuer_confirmed": True}
 
     async def no_op(*_args, **_kwargs):
         return None
 
+    from contextlib import asynccontextmanager
+    @asynccontextmanager
+    async def mock_billing_transaction():
+        yield None
+
     monkeypatch.setattr(server, "get_settings", fixed_settings)
     monkeypatch.setattr(server, "notify", no_op)
+    monkeypatch.setattr(server, "_billing_transaction", mock_billing_transaction)
     invoices = asyncio.run(server.do_generate_invoices("2026-10"))
 
     assert len(invoices) == 1
     invoice = asyncio.run(database.invoices.find_one({"period": "2026-10"}))
-    credit_line = next(line for line in invoice["line_items"] if line.get("type") == "credit_note")
+    lines = asyncio.run(database.invoice_line_items.find({"invoice_id": invoice["id"]}).to_list(None))
+    credit_line = next(line for line in lines if line.get("type") == "credit_note")
     assert invoice["gross_commission"] == 10
     assert invoice["credit_adjustment"] == min(10, credit_amount)
     assert invoice["amount"] == expected_amount
