@@ -1739,3 +1739,33 @@ Object.assign(ka, {
 Object.assign(ru, {
   'orders.orderTotal': 'Полная сумма заказа',
 });
+Object.assign(en, {
+  'adminOrders.search': 'Search by order number, store or distributor…',
+  'adminOrders.filters': 'Filters', 'adminOrders.clear': 'Clear', 'adminOrders.all': 'All',
+  'adminOrders.date': 'Order date', 'adminOrders.today': 'Today', 'adminOrders.yesterday': 'Yesterday',
+  'adminOrders.last7': 'Last 7 days', 'adminOrders.last30': 'Last 30 days', 'adminOrders.custom': 'Custom period',
+  'adminOrders.from': 'From', 'adminOrders.to': 'To', 'adminOrders.paymentStatus': 'Payment status',
+  'adminOrders.orderStatus': 'Order status', 'adminOrders.previous': 'Previous', 'adminOrders.next': 'Next',
+  'adminOrders.loading': 'Loading orders…', 'adminOrders.invalidDate': 'The start date must not be after the end date.',
+  'adminOrders.optionsError': 'Could not load filter options.',
+});
+Object.assign(ka, {
+  'adminOrders.search': 'მოძებნე შეკვეთის ნომრით, მაღაზიით ან დისტრიბუტორით…',
+  'adminOrders.filters': 'ფილტრები', 'adminOrders.clear': 'გასუფთავება', 'adminOrders.all': 'ყველა',
+  'adminOrders.date': 'შეკვეთის თარიღი', 'adminOrders.today': 'დღეს', 'adminOrders.yesterday': 'გუშინ',
+  'adminOrders.last7': 'ბოლო 7 დღე', 'adminOrders.last30': 'ბოლო 30 დღე', 'adminOrders.custom': 'კონკრეტული პერიოდი',
+  'adminOrders.from': 'დან', 'adminOrders.to': 'მდე', 'adminOrders.paymentStatus': 'გადახდის სტატუსი',
+  'adminOrders.orderStatus': 'შეკვეთის სტატუსი', 'adminOrders.previous': 'წინა', 'adminOrders.next': 'შემდეგი',
+  'adminOrders.loading': 'შეკვეთები იტვირთება…', 'adminOrders.invalidDate': 'საწყისი თარიღი საბოლოო თარიღზე გვიან ვერ იქნება.',
+  'adminOrders.optionsError': 'ფილტრების მონაცემები ვერ ჩაიტვირთა.',
+});
+Object.assign(ru, {
+  'adminOrders.search': 'Поиск по номеру заказа, магазину или дистрибьютору…',
+  'adminOrders.filters': 'Фильтры', 'adminOrders.clear': 'Очистить', 'adminOrders.all': 'Все',
+  'adminOrders.date': 'Дата заказа', 'adminOrders.today': 'Сегодня', 'adminOrders.yesterday': 'Вчера',
+  'adminOrders.last7': 'Последние 7 дней', 'adminOrders.last30': 'Последние 30 дней', 'adminOrders.custom': 'Произвольный период',
+  'adminOrders.from': 'С', 'adminOrders.to': 'По', 'adminOrders.paymentStatus': 'Статус оплаты',
+  'adminOrders.orderStatus': 'Статус заказа', 'adminOrders.previous': 'Назад', 'adminOrders.next': 'Далее',
+  'adminOrders.loading': 'Загрузка заказов…', 'adminOrders.invalidDate': 'Начальная дата не может быть позже конечной.',
+  'adminOrders.optionsError': 'Не удалось загрузить параметры фильтров.',
+});

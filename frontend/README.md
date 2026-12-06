@@ -19,6 +19,13 @@ at build time via `vite.config.mjs`).
 Hot reload is Vite HMR; restart the `frontend` supervisor program only after changing `.env`
 or `vite.config.mjs`, or after installing dependencies (`yarn add`, never npm).
 
+## Admin order search
+
+The admin orders page searches all orders on the server, including older pages. Search and filters
+can be combined and cleared together; order dates use the Asia/Tbilisi calendar, with both custom
+range endpoints included. Payment filters use the existing order balance and legacy payment fields.
+Store and distributor options come from order history, including accounts no longer present.
+
 ## Delivery route traffic and driver links
 
 Set `VITE_GOOGLE_MAPS_API_KEY` in the frontend environment and enable the Google Maps JavaScript API

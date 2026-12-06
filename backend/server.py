@@ -5209,6 +5209,124 @@ def _page(limit: Optional[int], offset: int, default_limit: int) -> tuple:
     return size, max(0, int(offset))
 
 
+async def _prepare_order_list(docs: list, user: dict) -> list:
+    for order in docs:
+        order.setdefault("payment_method", "cash")
+        order.setdefault("amount_paid", order.get("total", 0) if order.get("paid_at_checkout") or order.get("payment_status") == "Succeeded" else 0)
+        order.setdefault("payment_entries", [])
+        order.update(order_payment_fields(order))
+        order["lifecycle_status"] = lifecycle_status(order)
+    if user["role"] == "retailer":
+        docs = [hide_commission_from_store(order) for order in docs]
+    else:
+        for order in docs:
+            if not is_external_order(order):
+                try:
+                    order["commission_breakdown"] = commission_breakdown(order)
+                except moneylib.MoneyError:
+                    logger.warning("Order %s has an invalid amount; commission breakdown omitted", order.get("id"))
+    return await _attach_supplier_logos(docs)
+
+
+@api.get("/admin/order-filter-options")
+async def admin_order_filter_options(user: dict = Depends(require_role("admin"))):
+    async def options(id_field, name_field):
+        pipeline = [
+            {"$match": {id_field: {"$nin": [None, ""]}}},
+            {"$sort": {"created_at": -1}},
+            {"$group": {"_id": f"${id_field}", "name": {"$first": f"${name_field}"}}},
+            {"$sort": {"name": 1, "_id": 1}},
+        ]
+        rows = await db.orders.aggregate(pipeline).to_list(None)
+        return [{"id": row["_id"], "name": row.get("name") or row["_id"]} for row in rows]
+
+    return {"suppliers": await options("supplier_id", "supplier_name"),
+            "retailers": await options("retailer_id", "retailer_name")}
+
+
+@api.get("/admin/orders")
+async def admin_filtered_orders(
+    search: str = "", search_statuses: str = "", status: str = "",
+    payment: str = "", supplier_id: str = "", retailer_id: str = "",
+    date_from: Optional[date] = None, date_to: Optional[date] = None,
+    order_id: str = "", limit: int = 50, offset: int = 0,
+    user: dict = Depends(require_role("admin")),
+):
+    statuses = {"Pending Payment", "Pending", "Processing", "In Transit", "Delivered", "Cancelled"}
+    if status and status not in statuses:
+        raise HTTPException(422, "Invalid order status.")
+    if payment and payment not in {"paid", "unpaid", "partial"}:
+        raise HTTPException(422, "Invalid payment status.")
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "Start date must not be after end date.")
+    if date_to == date.max:
+        raise HTTPException(422, "End date is out of range.")
+
+    clauses = []
+    search = search.strip()
+    if search:
+        pattern = re.escape(search)
+        regex = {"$regex": pattern, "$options": "i"}
+        users = await db.users.find(
+            {"$or": [{field: regex} for field in ("name", "business_name", "phone")]},
+            {"_id": 0, "id": 1},
+        ).to_list(None)
+        ids = [row["id"] for row in users if row.get("id")]
+        search_clauses = [{field: regex} for field in (
+            "order_no", "retailer_name", "supplier_name", "customer_name", "customer_phone", "status",
+        )]
+        if ids:
+            search_clauses.extend([{"retailer_id": {"$in": ids}}, {"supplier_id": {"$in": ids}}])
+        matched_statuses = [value for value in search_statuses.split(",") if value in statuses]
+        if matched_statuses:
+            search_clauses.append({"status": {"$in": matched_statuses}})
+        clauses.append({"$or": search_clauses})
+    for field, value in (("status", status), ("supplier_id", supplier_id),
+                         ("retailer_id", retailer_id), ("id", order_id)):
+        if value:
+            clauses.append({field: value})
+    if date_from or date_to:
+        bounds = {}
+        tz = ZoneInfo("Asia/Tbilisi")
+        if date_from:
+            bounds["$gte"] = datetime.combine(date_from, datetime.min.time(), tz).astimezone(timezone.utc).isoformat()
+        if date_to:
+            bounds["$lt"] = datetime.combine(date_to + timedelta(days=1), datetime.min.time(), tz).astimezone(timezone.utc).isoformat()
+        clauses.append({"created_at": bounds})
+    if payment:
+        # Match order_payment_fields, including old orders without amount_paid.
+        total = {"$floor": {"$add": [{"$multiply": [{"$ifNull": ["$total", 0]}, 100]}, 0.5]}}
+        paid = {"$floor": {"$add": [{"$multiply": [{"$ifNull": ["$amount_paid", 0]}, 100]}, 0.5]}}
+        implicit_paid = {"$and": [
+            {"amount_paid": {"$exists": False}},
+            {"$or": [{"paid_at_checkout": True}, {"payment_status": "Succeeded"}]},
+        ]}
+        explicit = {"amount_paid": {"$exists": True}}
+        positive_total = {"$expr": {"$gt": [total, 0]}}
+        if payment == "paid":
+            clauses.append({"$and": [positive_total, {"$or": [
+                implicit_paid, {"$and": [explicit, {"$expr": {"$gte": [paid, total]}}]},
+            ]}]})
+        elif payment == "partial":
+            clauses.append({"$and": [explicit, positive_total,
+                                      {"$expr": {"$gt": [paid, 0]}},
+                                      {"$expr": {"$lt": [paid, total]}}]})
+        else:
+            clauses.append({"$or": [
+                {"$expr": {"$lte": [total, 0]}},
+                {"$and": [explicit, {"$expr": {"$lte": [paid, 0]}}]},
+                {"$and": [{"amount_paid": {"$exists": False}},
+                           {"paid_at_checkout": {"$ne": True}}, {"payment_status": {"$ne": "Succeeded"}}]},
+            ]})
+    query = {"$and": clauses} if clauses else {}
+    size, skip = _page(limit, offset, 50)
+    count = await db.orders.count_documents(query)
+    docs = await db.orders.find(query, {"_id": 0}).sort(
+        [("created_at", -1), ("id", -1)]
+    ).skip(skip).limit(size).to_list(size)
+    return {"orders": await _prepare_order_list(docs, user), "total": count}
+
+
 @api.get("/orders")
 async def list_orders(
     response: Response,
@@ -5247,22 +5365,7 @@ async def list_orders(
     size, skip = _page(limit, offset, 500)
     response.headers["X-Total-Count"] = str(await db.orders.count_documents(q))
     docs = await db.orders.find(q, {"_id": 0}).sort("created_at", -1).skip(skip).limit(size).to_list(size)
-    for d in docs:
-        d.setdefault("payment_method", "cash")
-        d.setdefault("amount_paid", d.get("total", 0) if d.get("paid_at_checkout") or d.get("payment_status") == "Succeeded" else 0)
-        d.setdefault("payment_entries", [])
-        d.update(order_payment_fields(d))
-        d["lifecycle_status"] = lifecycle_status(d)
-    if user["role"] == "retailer":
-        docs = [hide_commission_from_store(d) for d in docs]
-    else:
-        for d in docs:
-            if not is_external_order(d):
-                try:
-                    d["commission_breakdown"] = commission_breakdown(d)
-                except moneylib.MoneyError:
-                    logger.warning("Order %s has an invalid amount; commission breakdown omitted", d.get("id"))
-    return await _attach_supplier_logos(docs)
+    return await _prepare_order_list(docs, user)
 
 
 @api.get("/store/purchase-orders")
@@ -12418,6 +12521,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 PERFORMANCE_INDEXES = [
+    ("orders", [("created_at", -1), ("id", -1)]),
     ("orders", [("supplier_id", 1), ("created_at", -1)]),
     ("orders", [("supplier_id", 1), ("status", 1), ("delivered_at", 1)]),
     ("orders", [("retailer_id", 1), ("branch_id", 1), ("created_at", -1)]),
