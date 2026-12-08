@@ -26,7 +26,7 @@ def test_legacy_sensitive_fields_are_migrated_before_startup(monkeypatch):
         await database.invoices.insert_one({"id": "invoice-1", "issuer_iban": "GE29000000000000000005"})
         monkeypatch.setattr(server, "db", database)
         await server.migrate_sensitive_fields()
-        await server.remove_plaintext_card_tokens()
+        await server.clear_simulated_payment_cards()
         user = await database.users.find_one({"id": "supplier-1"})
         order = await database.orders.find_one({"id": "order-1"})
         settings = await database.settings.find_one({"id": "platform"})
@@ -37,10 +37,8 @@ def test_legacy_sensitive_fields_are_migrated_before_startup(monkeypatch):
 
     assert user["iban"].startswith("enc:v1:")
     assert user["bank_accounts"][0]["iban"].startswith("enc:v1:")
-    assert user["card_last4"].startswith("enc:v1:")
-    assert user["payment_cards"][0]["last4"].startswith("enc:v1:")
-    assert "token" not in user["payment_cards"][0]
-    assert "card_token" not in user
+    for field in ("card_last4", "card_expiry", "payment_cards", "card_token"):
+        assert field not in user
     assert order["bank_account_snapshot"]["iban"].startswith("enc:v1:")
     assert order["platform_split"]["platform_iban"].startswith("enc:v1:")
     assert settings["issuer_iban"].startswith("enc:v1:")
@@ -58,6 +56,6 @@ def test_public_user_serializer_never_exposes_password_or_payment_tokens(monkeyp
     public = server.public_user_document(stored)
 
     assert public["iban"] == "GE29000000000000000000"
-    assert public["card_last4"] == "9087"
+    assert "card_last4" not in public
     assert "password_hash" not in public and "card_token" not in public
     assert "payment_cards" not in public and "_id" not in public

@@ -3,17 +3,10 @@ import os
 import pytest
 import requests
 
-BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', 'http://localhost:8000').rstrip('/')
-# Load from frontend/.env fallback
-if 'REACT_APP_BACKEND_URL' not in os.environ:
-    try:
-        with open('/app/frontend/.env') as f:
-            for line in f:
-                if line.startswith('REACT_APP_BACKEND_URL='):
-                    BASE_URL = line.split('=', 1)[1].strip().rstrip('/')
-    except Exception:
-        pass
+if os.environ.get("RUN_LIVE_API_TESTS") != "1":
+    pytest.skip("live API tests require RUN_LIVE_API_TESTS=1 and an isolated test service", allow_module_level=True)
 
+BASE_URL = os.environ["REACT_APP_BACKEND_URL"].rstrip('/')
 API = f"{BASE_URL}/api"
 
 ADMIN = ("mgv67mk2j5@privaterelay.appleid.com", "Admin@123")

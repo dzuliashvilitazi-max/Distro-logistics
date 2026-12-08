@@ -77,11 +77,16 @@ For MongoDB Atlas, add only the backend's stable egress IP/CIDR to Network Acces
 
 ## Test Execution
 
-Do not run integration tests against production credentials or a production database. Use an isolated test Mongo database and test gateway credentials. Run deterministic unit/API tests first, then the live-service integration tests separately:
+Do not run integration tests against production credentials or a production database. The live API test modules are skipped by default because they create and change records, including orders and payment state. Run them only against an isolated test backend, isolated test Mongo database and test gateway configuration; never point them at production. Set `RUN_LIVE_API_TESTS=1` and explicitly set `REACT_APP_BACKEND_URL` to that test backend. The billing tests additionally require the test backend's `WEBHOOK_CRON_SECRET`. OTP tests also expect the test service's supervisor logs at `/var/log/supervisor/backend.*.log` and seeded accounts; the other live suites also require their expected seeded accounts and data.
+
+Run deterministic unit/API tests first, then the live-service integration tests separately:
 
 ```powershell
 python -m pytest tests/test_security.py tests/test_admin_broadcast.py tests/test_invoice_webhook.py tests/test_financial_audit.py -q -p no:cacheprovider
+$env:RUN_LIVE_API_TESTS = "1"
+$env:REACT_APP_BACKEND_URL = "http://localhost:8000" # isolated test backend only
 python -m pytest tests/test_payments_checkout.py tests/test_payment_method.py -q -n 0 --tb=short
+Remove-Item Env:\RUN_LIVE_API_TESTS
 ```
 
 The repository's `pytest.ini` pins two xdist workers for the full suite because generated/live-backend tests share state; do not change its configured `addopts`. The focused integration command uses `-n 0` to avoid concurrent state changes within those selected modules. Keep HTTP calls bounded by explicit `requests`/`httpx` timeouts, use a separate test backend, and split long integration suites into smaller CI jobs with per-job timeouts rather than increasing a single global timeout indefinitely.

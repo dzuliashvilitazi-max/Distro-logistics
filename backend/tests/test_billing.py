@@ -2,11 +2,9 @@
 import os
 import pytest
 import requests
-from dotenv import load_dotenv
-from pathlib import Path
 
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
-load_dotenv(Path(__file__).resolve().parent.parent.parent / "frontend" / ".env")
+if os.environ.get("RUN_LIVE_API_TESTS") != "1":
+    pytest.skip("live API tests require RUN_LIVE_API_TESTS=1 and an isolated test service", allow_module_level=True)
 
 BASE_URL = os.environ["REACT_APP_BACKEND_URL"].rstrip("/")
 API = f"{BASE_URL}/api"

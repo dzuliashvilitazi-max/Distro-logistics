@@ -7,20 +7,10 @@ import subprocess
 import pytest
 import requests
 
-def _load_backend_url():
-    url = os.environ.get('REACT_APP_BACKEND_URL')
-    if not url:
-        env_path = os.path.join(os.path.dirname(__file__), '..', '..', 'frontend', '.env')
-        with open(env_path) as f:
-            for line in f:
-                if line.startswith('REACT_APP_BACKEND_URL='):
-                    url = line.split('=', 1)[1].strip()
-                    break
-    assert url, "REACT_APP_BACKEND_URL not set"
-    return url.rstrip('/')
+if os.environ.get("RUN_LIVE_API_TESTS") != "1":
+    pytest.skip("live API tests require RUN_LIVE_API_TESTS=1 and an isolated test service", allow_module_level=True)
 
-
-BASE_URL = _load_backend_url()
+BASE_URL = os.environ["REACT_APP_BACKEND_URL"].rstrip('/')
 API = f"{BASE_URL}/api"
 
 ADMIN_EMAIL = "mgv67mk2j5@privaterelay.appleid.com"

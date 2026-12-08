@@ -3,19 +3,11 @@ import os
 import pytest
 import requests
 
-BASE_URL = (os.environ.get('REACT_APP_BACKEND_URL') or '').rstrip('/')
-if not BASE_URL:
-    with open('/app/frontend/.env') as f:
-        for line in f:
-            if line.startswith('REACT_APP_BACKEND_URL='):
-                BASE_URL = line.split('=', 1)[1].strip().rstrip('/')
-API = f"{BASE_URL}/api"
+if os.environ.get("RUN_LIVE_API_TESTS") != "1":
+    pytest.skip("live API tests require RUN_LIVE_API_TESTS=1 and an isolated test service", allow_module_level=True)
 
-WEBHOOK_CRON_SECRET = ""
-with open('/app/backend/.env') as f:
-    for line in f:
-        if line.startswith('WEBHOOK_CRON_SECRET='):
-            WEBHOOK_CRON_SECRET = line.split('=', 1)[1].strip().strip('"').strip("'")
+BASE_URL = os.environ["REACT_APP_BACKEND_URL"].rstrip('/')
+API = f"{BASE_URL}/api"
 
 ADMIN = ("mgv67mk2j5@privaterelay.appleid.com", "Admin@123")
 RETAILER = ("cornerstore@distro.com", "Password@123")
@@ -101,22 +93,9 @@ class TestOnlineCheckout:
         assert r.status_code == 403
 
     def test_frozen_supplier_rejects_order(self, ctx):
-        # snacknation is seeded frozen; placing order with it (any method) should 403.
-        # If a previous integration run settled snack's invoice, re-freeze it for this check.
         fin = requests.get(f"{API}/admin/financials", headers=_h(ctx["admin"]["token"])).json()
         snack = next((s for s in fin["suppliers"] if "snack" in s["supplier_name"].lower()), None)
-        if not snack or not snack.get("frozen"):
-            # Force-freeze via mongo for test determinism
-            try:
-                import motor.motor_asyncio, asyncio, os as _os
-                async def _freeze():
-                    cli = motor.motor_asyncio.AsyncIOMotorClient(_os.environ.get("MONGO_URL", "mongodb://localhost:27017"))
-                    await cli[_os.environ.get("DB_NAME", "test_database")].users.update_one(
-                        {"email": "snacknation@distro.com"}, {"$set": {"billing_frozen": True}})
-                    cli.close()
-                asyncio.run(_freeze())
-            except Exception as e:
-                pytest.skip(f"Cannot force-freeze snack: {e}")
+        assert snack and snack.get("frozen"), "Isolated test service must have a frozen SnackNation supplier"
         prods = requests.get(f"{API}/products").json()
         snack_prod = next((p for p in prods if "snack" in (p.get("supplier_name") or "").lower() and p["stock"] > p["moq"]), None)
         if not snack_prod:
