@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import { useI18n } from "@/context/I18nContext";
-import { requestErrorMessage } from "@/lib/api";
+import { api, requestErrorMessage } from "@/lib/api";
 import { PublicLangSwitcher } from "@/pages/Landing";
 import { Truck, Store, Warehouse, Loader2, ArrowRight, Mail } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -32,9 +32,13 @@ export default function Auth({ mode }) {
   const [mustChangePassword, setMustChangePassword] = useState(false);
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [accountNotifications, setAccountNotifications] = useState(null);
   const [form, setForm] = useState({ email: "", password: "", name: "", business_name: "", address: "", city: "", cities: [], phone: "", category: "", category_ids: [], business_sectors: [], identification_number: "", vat_registered: null, establishment_type: "grocery", establishment_type_other: "", bank_name: "", iban: "" });
 
-  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const set = (k) => (e) => {
+    if (k === "email" || k === "password") setAccountNotifications(null);
+    setForm((f) => ({ ...f, [k]: e.target.value }));
+  };
 
   const submit = async (e) => {
     e.preventDefault();
@@ -83,6 +87,10 @@ export default function Auth({ mode }) {
         setVerifyEmail(form.email);
         setVerificationEmailSent(true);
         toast.message(t("verify.notVerified"));
+      } else if (detail === "ACCOUNT_APPROVAL_PENDING") {
+        toast.error("თქვენი ანგარიში ჯერ არ არის დამტკიცებული ადმინისტრატორის მიერ.");
+      } else if (detail?.code === "ACCOUNT_REJECTED") {
+        toast.error(detail.reason ? `ანგარიში უარყოფილია: ${detail.reason}` : "ანგარიში უარყოფილია.");
       } else if (detail?.code === "PASSWORD_RESET_REQUIRED") {
         setMustChangePassword(true);
         setNewPassword("");
@@ -99,9 +107,14 @@ export default function Auth({ mode }) {
     e.preventDefault();
     setVerifying(true);
     try {
-      await verifyOtp(verifyEmail, code);
-      toast.success(t("verify.success"));
-      navigate("/");
+      const verifiedUser = await verifyOtp(verifyEmail, code);
+      if (verifiedUser?.approval_pending) {
+        toast.success(verifiedUser.approval_message);
+        setVerifyEmail(null);
+      } else {
+        toast.success(t("verify.success"));
+        navigate("/");
+      }
     } catch (err) {
       toast.error(requestErrorMessage(err));
     } finally {
@@ -112,6 +125,21 @@ export default function Auth({ mode }) {
   const doResend = async () => {
     try { await resendOtp(verifyEmail); setVerificationEmailSent(true); toast.success(t("verify.resent")); }
     catch (err) { toast.error(requestErrorMessage(err)); }
+  };
+
+  const viewAccountNotifications = async () => {
+    setLoading(true);
+    try {
+      const { data } = await api.post("/auth/account-notifications", {
+        email: form.email, password: form.password,
+      });
+      setAccountNotifications(data);
+    } catch (err) {
+      setAccountNotifications(null);
+      toast.error(requestErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
   };
 
   if (verifyEmail) {
@@ -154,6 +182,16 @@ export default function Auth({ mode }) {
           <div className="mb-4 flex justify-end"><PublicLangSwitcher /></div>
           <h1 className="text-3xl font-extrabold tracking-tight">{isRegister ? t("auth.createYourAccount") : t("auth.signIn")}</h1>
           <p className="mt-2 text-sm text-muted-foreground">{mustChangePassword ? t("auth.temporaryPasswordInstruction") : isRegister ? t("auth.registerSubtitle") : t("auth.signInSubtitle")}</p>
+          {!isRegister && accountNotifications && (
+            <section className="mt-4 rounded-lg border p-4" aria-label="ანგარიშის შეტყობინებები">
+              <h2 className="font-semibold">ანგარიშის შეტყობინებები</h2>
+              {accountNotifications.notifications.length === 0 && <p className="mt-2 text-sm">შეტყობინებები არ არის.</p>}
+              {accountNotifications.notifications.map((item) => (
+                <p className="mt-2 text-sm" key={item.id}>{item.text} <span className="text-muted-foreground">{item.created_at}</span></p>
+              ))}
+              {accountNotifications.total > accountNotifications.notifications.length && <p className="mt-2 text-sm">ნაჩვენებია ბოლო 50 შეტყობინება.</p>}
+            </section>
+          )}
 
           <form onSubmit={submit} className="mt-8 space-y-4">
             {isRegister && (
@@ -224,8 +262,8 @@ export default function Auth({ mode }) {
                 </div>
               </>
             )}
-            <div><Label htmlFor="email">{t("auth.email")}</Label><Input id="email" type="email" required value={form.email} onChange={set("email")} className="mt-1.5" data-testid="auth-email" placeholder="you@business.com" /></div>
-            <div><Label htmlFor="password">{t("auth.password")}</Label><Input id="password" type="password" required value={form.password} onChange={set("password")} className="mt-1.5" data-testid="auth-password" placeholder="••••••••" /></div>
+            <div><Label htmlFor="email">{t("auth.email")}</Label><Input id="email" type="email" required disabled={loading} value={form.email} onChange={set("email")} className="mt-1.5" data-testid="auth-email" placeholder="you@business.com" /></div>
+            <div><Label htmlFor="password">{t("auth.password")}</Label><Input id="password" type="password" required disabled={loading} value={form.password} onChange={set("password")} className="mt-1.5" data-testid="auth-password" placeholder="••••••••" /></div>
             {mustChangePassword && (
               <>
                 <div><Label htmlFor="new-password">{t("auth.newPassword")}</Label><Input id="new-password" type="password" required minLength={8} maxLength={72} value={newPassword} onChange={(event) => setNewPassword(event.target.value)} className="mt-1.5" data-testid="staff-new-password" /></div>
@@ -267,6 +305,7 @@ export default function Auth({ mode }) {
             <Button type="submit" className="h-11 w-full text-base" disabled={loading || (isRegister && (!agreed || (role === "supplier" && !agreedDistributor)))} data-testid="auth-submit">
               {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <>{isRegister ? t("auth.createAccount") : t("auth.signIn")} <ArrowRight className="ml-1.5 h-4 w-4" /></>}
             </Button>
+            {!isRegister && <Button type="button" variant="outline" className="w-full" disabled={loading || !form.email || !form.password} onClick={viewAccountNotifications}>ანგარიშის შეტყობინებების ნახვა</Button>}
           </form>
 
           {!isRegister && <div className="mt-3 text-right">

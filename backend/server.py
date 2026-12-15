@@ -29,6 +29,7 @@ import money as moneylib
 from product_media import complete_product_media
 import product_images
 import login_throttle
+import account_email_outbox
 import distributor_reports as reports
 
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Form, Response, WebSocket, WebSocketDisconnect
@@ -191,6 +192,46 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+@asynccontextmanager
+async def activity_transaction():
+    async with await client.start_session() as session:
+        async with session.start_transaction():
+            yield session
+
+
+async def record_account_activity(target_id: str, action: str, actor_id: str,
+                                  entity_id: Optional[str] = None, session=None) -> None:
+    event = {
+        "id": str(uuid.uuid4()), "target_user_id": target_id, "action": action,
+        "actor_id": actor_id, "created_at": now_iso(),
+    }
+    if entity_id:
+        event["entity_id"] = entity_id
+    try:
+        await db.account_activity.insert_one(event, **({"session": session} if session is not None else {}))
+    except PyMongoError as error:
+        if session is not None:
+            raise
+        logger.exception("Could not record account activity %s for %s", action, target_id)
+        raise HTTPException(503, "The action may have succeeded, but its activity record failed; contact support.") from error
+
+
+async def ensure_account_access(user: dict) -> None:
+    if user.get("role") not in ("admin", "supplier", "retailer"):
+        return
+    if user.get("status", "active") != "active" or user.get("active") is False:
+        raise HTTPException(403, "Your account is not active. Administrative approval or activation is required.")
+    if user.get("role") not in ("supplier", "retailer"):
+        return
+    owner_id = user.get("supplier_id") if user["role"] == "supplier" else user.get("retailer_id")
+    if owner_id and owner_id != user.get("id"):
+        owner = await db.users.find_one(
+            {"id": owner_id, "role": user["role"]}, {"_id": 0, "id": 1, "status": 1, "active": 1}
+        )
+        if owner is None or owner.get("status", "active") != "active" or owner.get("active") is False:
+            raise HTTPException(403, "The business account is not active.")
+
+
 def _analytics_date_range(start_date: Optional[str], end_date: Optional[str], max_days: int = 366):
     if not start_date and not end_date:
         return None
@@ -233,6 +274,7 @@ async def get_current_user(request: Request, cred: Optional[HTTPAuthorizationCre
     user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password_hash": 0})
     if not user:
         raise HTTPException(401, "User not found")
+    await ensure_account_access(user)
     user = safeguards.transform_iban_fields(user, encrypt=False)
     if user.get("role") == "retailer" and user.get("active") is False:
         raise HTTPException(403, "Store staff account is inactive.")
@@ -264,6 +306,10 @@ async def authenticate_websocket(websocket: WebSocket) -> Optional[dict]:
         user = await db.users.find_one({"id": payload.get("sub")}, {"_id": 0, "password_hash": 0})
         if not user:
             raise ValueError("User not found")
+        try:
+            await ensure_account_access(user)
+        except HTTPException as error:
+            raise ValueError("Account is not active") from error
         if user.get("role") == "supplier":
             user.setdefault("supplier_access_role", "branch_manager" if user.get("supplier_id") else "global_admin")
         elif user.get("role") == "retailer":
@@ -1430,7 +1476,7 @@ async def notify(user_id: str, text: str, ntype: str = "info", order_id: Optiona
                  invoice_id: Optional[str] = None, notification_id: Optional[str] = None,
                  product_id: Optional[str] = None, distributor_id: Optional[str] = None,
                  negotiation_id: Optional[str] = None, broadcast_id: Optional[str] = None,
-                 expires_at: Optional[str] = None):
+                 expires_at: Optional[str] = None, session=None, schedule_push: bool = True):
     notification = {
         "id": notification_id or str(uuid.uuid4()), "user_id": user_id, "text": text,
         "type": ntype, "read": False, "created_at": now_iso()
@@ -1455,25 +1501,36 @@ async def notify(user_id: str, text: str, ntype: str = "info", order_id: Optiona
         notification["expires_at"] = expires_at
     if notification_id:
         result = await db.notifications.update_one(
-            {"id": notification_id}, {"$setOnInsert": notification}, upsert=True
+            {"id": notification_id}, {"$setOnInsert": notification}, upsert=True,
+            **({"session": session} if session is not None else {}),
         )
         is_new = result.upserted_id is not None
     else:
-        await db.notifications.insert_one(notification)
+        await db.notifications.insert_one(notification, **({"session": session} if session is not None else {}))
         is_new = True
-    if is_new:
+    if is_new and schedule_push:
         web_push.schedule(db, notification)
+    return notification if is_new else None
 
 def clean(doc):
     doc.pop("_id", None)
     return doc
 
 
-def public_user_document(document: dict) -> dict:
+ADMIN_ONLY_USER_FIELDS = {
+    "admin_note", "special_terms", "individual_terms", "profile_updated_at", "profile_updated_by",
+    "account_status_history", "status_updated_by", "platform_commission_history",
+}
+
+
+def public_user_document(document: dict, *, include_admin_fields: bool = False) -> dict:
     user = _decrypt_sensitive_fields(dict(document))
     for field in ("_id", "password_hash", "otp_code_hash", "card_token", "payment_cards", "card_sim_status",
                   "card_verified", "card_brand", "card_last4", "card_expiry", "card_name"):
         user.pop(field, None)
+    if not include_admin_fields:
+        for field in ADMIN_ONLY_USER_FIELDS:
+            user.pop(field, None)
     return user
 
 
@@ -1694,7 +1751,7 @@ async def register(body: RegisterIn, request: Request):
         "bank_name": _validate_bank_name(body.bank_name) if body.bank_name else "",
         "iban": _validate_iban(body.iban),
         "vat_registered": body.vat_registered,
-        "status": "pending" if body.role == "supplier" else "active",
+        "status": "pending",
         "email_verified": False,
         "terms_accepted": True, "terms_accepted_at": accepted_at,
         "terms_accepted_ip": client_ip, "terms_version": terms_version,
@@ -1746,6 +1803,7 @@ async def register(body: RegisterIn, request: Request):
             }
         await db.terms_acceptances.insert_one(acceptance)
     email_sent = bool(await issue_otp(email, body.name))
+    await record_account_activity(uid, "registered", uid)
     return {"verification_required": True, "email": email, "email_sent": email_sent}
 
 
@@ -1765,18 +1823,26 @@ async def verify_otp(body: VerifyOtpIn):
         raise HTTPException(400, "Invalid verification code")
     await db.users.update_one({"id": user["id"]}, {"$set": {"email_verified": True}})
     await db.email_otps.delete_one({"email": email})
-    if user["role"] == "supplier":
-        user.setdefault("supplier_access_role", "global_admin")
-        user["branch_role"] = "Global Admin"
+    if user["role"] in ("supplier", "retailer") and user.get("status", "active") == "pending":
         for a in await db.users.find({"role": "admin"}).to_list(10):
-            await notify(a["id"], f"დასადასტურებლად ახალი მომწოდებელი დარეგისტრირდა: „{user['business_name']}“", "approval")
+            account_type = "მომწოდებელი" if user["role"] == "supplier" else "ბიზნეს ობიექტი"
+            await notify(a["id"], f"დასადასტურებლად ახალი {account_type} დარეგისტრირდა: „{user['business_name']}“", "approval")
+    if user.get("status", "active") != "active":
+        return {
+            "approval_pending": True,
+            "message": (
+                "თქვენი რეგისტრაცია მიღებულია. მიმდინარეობს ადმინისტრაციული შემოწმება. ანგარიშის გააქტიურების შემდეგ მიიღებთ შეტყობინებას."
+                if user.get("status") == "pending" else "თქვენი ანგარიში არ არის აქტიური. დაუკავშირდით ადმინისტრაციას."
+            ),
+        }
+    await ensure_account_access(user)
+    if user["role"] == "supplier":
+        user.setdefault("supplier_access_role", "branch_manager" if user.get("supplier_id") else "global_admin")
+        user["branch_role"] = "Branch Manager" if user["supplier_access_role"] == "branch_manager" else "Global Admin"
     elif user["role"] == "retailer":
         user.setdefault("store_access_role", "global_admin")
-        user["branch_role"] = {
-            "global_admin": "Global Admin",
-            "branch_manager": "Branch Manager",
-            "staff": "Staff",
-        }.get(user["store_access_role"], "Staff")
+        user["branch_role"] = {"global_admin": "Global Admin", "branch_manager": "Branch Manager",
+                               "staff": "Staff"}.get(user["store_access_role"], "Staff")
         user["permissions"] = effective_store_permissions(user)
     token = create_token(user["id"], user)
     u = public_user_document(user)
@@ -1801,8 +1867,7 @@ async def resend_otp(body: ResendIn):
     return {"sent": True, "email": email}
 
 
-@api.post("/auth/login")
-async def login(body: LoginIn, request: Request):
+async def authenticate_login_credentials(body: LoginIn, request: Request) -> dict:
     throttle_email = login_throttle.normalize_email(body.email)
     network = login_throttle.client_network(
         request.headers.get("x-forwarded-for"), request.client.host if request.client else None,
@@ -1819,12 +1884,48 @@ async def login(body: LoginIn, request: Request):
     password_ok = verify_password(body.password, user["password_hash"] if user else _DUMMY_PASSWORD_HASH)
     if not user or not password_ok:
         await login_throttle.record_failure(db, network, throttle_email)
+        if user:
+            await record_account_activity(user["id"], "authentication_failed", user["id"])
         raise HTTPException(401, "Invalid email or password")
     await login_throttle.record_success(db, network, throttle_email)
+    return user
+
+
+@api.post("/auth/account-notifications")
+async def account_notifications(
+    body: LoginIn, request: Request, response: Response,
+    skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+):
+    user = await authenticate_login_credentials(body, request)
+    if user.get("email_verified") is not True:
+        raise HTTPException(403, "Email verification is required.")
+    await record_account_activity(user["id"], "account_notifications_viewed", user["id"])
+    response.headers["Cache-Control"] = "no-store"
+    query = {"user_id": user["id"], "type": "account"}
+    notifications = await db.notifications.find(
+        query, {"_id": 0, "id": 1, "type": 1, "text": 1, "created_at": 1, "read": 1}
+    ).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
+    return {"notifications": notifications, "total": await db.notifications.count_documents(query)}
+
+
+@api.post("/auth/login")
+async def login(body: LoginIn, request: Request):
+    user = await authenticate_login_credentials(body, request)
     if user.get("email_verified") is not True:
         if not await issue_otp(user["email"], user.get("name", "")):
             raise HTTPException(503, "Verification email could not be sent. Please try again later.")
         raise HTTPException(403, "EMAIL_NOT_VERIFIED")
+    if user.get("role") in ("supplier", "retailer") and user.get("status", "active") != "active":
+        await record_account_activity(user["id"], "login_denied_inactive", user["id"])
+        status = user.get("status", "pending")
+        if status == "rejected":
+            raise HTTPException(403, {"code": "ACCOUNT_REJECTED", "reason": user.get("status_reason", "")})
+        if status == "blocked":
+            raise HTTPException(403, "This account is blocked.")
+        if status == "suspended":
+            raise HTTPException(403, "This account is suspended.")
+        raise HTTPException(403, "ACCOUNT_APPROVAL_PENDING")
+    await ensure_account_access(user)
     if user.get("role") == "retailer" and user.get("active") is False:
         raise HTTPException(403, "Store staff account is inactive.")
     if user.get("role") == "supplier" and user.get("active") is False:
@@ -1845,6 +1946,7 @@ async def login(body: LoginIn, request: Request):
         }.get(user["store_access_role"], "Staff")
         user["permissions"] = effective_store_permissions(user)
     token = create_token(user["id"], user)
+    await record_account_activity(user["id"], "login_succeeded", user["id"])
     return {"token": token, "user": public_user_document(user)}
 
 
@@ -1858,6 +1960,7 @@ async def staff_first_password(body: StaffFirstPasswordIn):
         raise HTTPException(401, "Invalid invitation credentials.")
     if user.get("email_verified") is not True:
         raise HTTPException(403, "EMAIL_NOT_VERIFIED")
+    await ensure_account_access(user)
     if user["role"] == "supplier" and (
         user.get("active") is False or not user.get("assigned_branch_id")
     ):
@@ -2310,7 +2413,7 @@ async def me(user: dict = Depends(get_current_user)):
         if group not in ("RETAIL", "SERVICE"):
             group = _entity_group_for_type(await _entity_type_for_user(user))
         user = {**user, "entityGroup": group, "is_retail": group == "RETAIL"}
-    return {k: v for k, v in user.items() if k not in ("payment_cards", "card_token")}
+    return {k: v for k, v in user.items() if k not in ADMIN_ONLY_USER_FIELDS | {"payment_cards", "card_token"}}
 
 
 # ---------- products ----------
@@ -4274,14 +4377,20 @@ async def create_product(
     initial_stock = data.pop("stock", 0)
     doc = {"id": pid, "supplier_id": owner_id, "supplier_name": user["business_name"],
            "warehouse_id": selected_warehouse_id, "stock": initial_stock, **data, "created_at": now_iso()}
-    await db.products.insert_one(dict(doc))
+    try:
+        async with activity_transaction() as session:
+            await db.products.insert_one(dict(doc), session=session)
+            inventory_collection = getattr(db, "warehouse_inventory", None)
+            if selected_warehouse_id and inventory_collection is not None:
+                await inventory_collection.insert_one({
+                    "id": str(uuid.uuid4()), "supplier_id": owner_id, "product_id": pid,
+                    "warehouse_id": selected_warehouse_id, "stock": initial_stock, "updated_at": now_iso(),
+                }, session=session)
+            await record_account_activity(owner_id, "product_created", user["id"], pid, session=session)
+    except PyMongoError as error:
+        logger.exception("Could not commit product creation and activity for %s", pid)
+        raise HTTPException(503, "Product creation could not be confirmed; refresh before retrying.") from error
     product_images.schedule(db, [pid])
-    inventory_collection = getattr(db, "warehouse_inventory", None)
-    if selected_warehouse_id and inventory_collection is not None:
-        await inventory_collection.insert_one({
-            "id": str(uuid.uuid4()), "supplier_id": owner_id, "product_id": pid,
-            "warehouse_id": selected_warehouse_id, "stock": initial_stock, "updated_at": now_iso(),
-        })
     return clean(doc)
 
 @api.put("/products/{pid}")
@@ -4319,6 +4428,7 @@ async def update_product(
         )
         updated = dict(prod)
         updated["stock"] = stock_amount
+        await record_account_activity(owner_id, "product_updated", user["id"], pid)
         return updated
     update_data["category"], category_id = await resolve_product_category(
         update_data.get("name", ""), owner_id, update_data.get("category"),
@@ -4340,6 +4450,7 @@ async def update_product(
     if selected_warehouse_id:
         updated["stock"] = stock_amount
         updated["warehouse_id"] = selected_warehouse_id
+    await record_account_activity(owner_id, "product_updated", user["id"], pid)
     return updated
 
 @api.delete("/products/{pid}")
@@ -4351,6 +4462,7 @@ async def delete_product(pid: str, user: dict = Depends(require_role("supplier")
     res = await db.products.delete_one({"id": pid, "supplier_id": owner_id})
     if res.deleted_count == 0:
         raise HTTPException(404, "Product not found")
+    await record_account_activity(owner_id, "product_deleted", user["id"], pid)
     return {"ok": True}
 
 
@@ -8649,6 +8761,9 @@ async def update_order_status(oid: str, body: StatusUpdate, user: dict = Depends
     if order.get("payment_method") in {"tbc", "bog"} and order.get("payment_status") != "Succeeded":
         raise HTTPException(409, "Order actions are unavailable until the bank confirms payment.")
     await apply_order_status(order, status, user["role"] == "retailer", (body.reason or "").strip() or None, rejected)
+    if user["role"] == "admin":
+        for owner_id in {order.get("supplier_id"), order.get("retailer_id")} - {None, ""}:
+            await record_account_activity(owner_id, "admin_order_status_changed", user["id"], oid)
     updated = await db.orders.find_one({"id": oid}, {"_id": 0})
     updated["lifecycle_status"] = lifecycle_status(updated)
     return updated
@@ -9409,6 +9524,60 @@ async def admin_analytics(user: dict = Depends(require_role("admin"))):
             "suppliers": counts.get("supplier", {}).get("count", 0),
             "pending_suppliers": counts.get("supplier", {}).get("pending", 0)}
 
+@api.get("/admin/dashboard-summary")
+async def admin_dashboard_summary(
+    start_date: Optional[str] = None, end_date: Optional[str] = None,
+    user: dict = Depends(require_role("admin")),
+):
+    selected_range = _analytics_date_range(start_date, end_date)
+    business_query = {"role": {"$in": ["supplier", "retailer"]},
+                      "supplier_id": {"$in": [None, ""]}, "retailer_id": {"$in": [None, ""]}}
+    active_query = {**business_query, "status": {"$in": ["active", None]}, "active": {"$ne": False}}
+    total_users, active_suppliers, active_stores, pending = await asyncio.gather(
+        db.users.count_documents({}),
+        db.users.count_documents({**active_query, "role": "supplier"}),
+        db.users.count_documents({**active_query, "role": "retailer"}),
+        db.users.count_documents({**business_query, "status": "pending"}),
+    )
+    order_query = {
+        "external_order": {"$ne": True}, "source": {"$ne": "external"},
+        **_analytics_date_query("created_at", selected_range),
+    }
+    projection = {
+        "_id": 0, "total": 1, "status": 1, "items": 1, "service_fee": 1, "commission_amount": 1,
+        "commission_rate": 1, "fee_value": 1, "commission_status": 1,
+        "commission_settled": 1, "invoice_id": 1,
+    }
+    count = 0
+    sales = accrued = moneylib.ZERO
+    async for order in db.orders.find(order_query, projection):
+        count += 1
+        sales += moneylib.order_net_total(order)
+        if order.get("status") == "Delivered":
+            accrued += moneylib.order_fee(order)
+    paid = unpaid = unbilled = moneylib.ZERO
+    async for invoice in db.invoices.find({}, {"_id": 0, "amount": 1, "status": 1}):
+        amount = moneylib.q(invoice.get("amount"))
+        if invoice.get("status") == "paid":
+            paid += amount
+        else:
+            unpaid += amount
+    async for order in db.orders.find(
+        {"external_order": {"$ne": True}, "source": {"$ne": "external"}, "status": "Delivered"}, projection
+    ):
+        if order.get("commission_settled") and not order.get("invoice_id"):
+            paid += moneylib.order_fee(order)
+        elif not order.get("invoice_id"):
+            unbilled += moneylib.order_fee(order)
+    return {
+        "total_users": total_users, "active_suppliers": active_suppliers, "active_stores": active_stores,
+        "pending_registrations": pending, "total_orders": count, "sales": moneylib.as_json(sales),
+        "delivered_commission": moneylib.as_json(accrued), "paid_commission_all_time": moneylib.as_json(paid),
+        "unpaid_invoices_all_time": moneylib.as_json(unpaid),
+        "unbilled_delivered_all_time": moneylib.as_json(unbilled),
+    }
+
+
 @api.get("/public/statistics")
 async def public_landing_statistics():
     roles = await db.users.distinct("role")
@@ -9501,6 +9670,7 @@ async def admin_analytics_overview(
     live = ("Pending", "Processing", "In Transit")
     since = (now - timedelta(days=30)).isoformat()
     order_fields = {"_id": 0, "status": 1, "total": 1, "commission_amount": 1, "service_fee": 1,
+                    "commission_rate": 1, "fee_value": 1, "commission_status": 1, "items": 1,
                     "created_at": 1, "source": 1, "external_order": 1}
 
     async def orders_by_period():
@@ -9521,7 +9691,7 @@ async def admin_analytics_overview(
             if status == "Cancelled":
                 a["cancelled"] += 1
                 continue
-            a["gmv"] += moneylib.q(order.get("total"))
+            a["gmv"] += moneylib.order_net_total(order)
             a["fees"] += moneylib.order_fee(order)
             a["non_cancelled"] += 1
             if status == "Delivered":
@@ -9603,25 +9773,281 @@ async def admin_analytics_overview(
 
 
 # ---------- admin user mgmt ----------
+def admin_user_document(document: dict, *, include_admin_fields: bool = False) -> dict:
+    return safeguards.redact(public_user_document(document, include_admin_fields=include_admin_fields))
+
+
 @api.get("/admin/users")
 async def admin_users(role: Optional[str] = None, user: dict = Depends(require_role("admin"))):
     q = {} if not role or role == "all" else {"role": role}
     users = await db.users.find(q, {"_id": 0}).sort("created_at", -1).to_list(1000)
-    return [public_user_document(user_doc) for user_doc in users]
+    return [admin_user_document(user_doc) for user_doc in users]
 
 @api.delete("/admin/users/{uid}")
 async def delete_admin_user(uid: str, user: dict = Depends(require_role("admin"))):
     if uid == user["id"]:
         raise HTTPException(400, "საკუთარი ანგარიშის წაშლა შეუძლებელია.")
-    target = await db.users.find_one({"id": uid}, {"_id": 0, "id": 1, "role": 1})
-    if not target:
-        raise HTTPException(404, "მომხმარებელი ვერ მოიძებნა.")
-    if target.get("role") == "admin" and await db.users.count_documents({"role": "admin"}) <= 1:
-        raise HTTPException(400, "ბოლო ადმინისტრატორის წაშლა შეუძლებელია.")
-    result = await db.users.delete_one({"id": uid})
-    if result.deleted_count == 0:
-        raise HTTPException(404, "მომხმარებელი ვერ მოიძებნა.")
+    try:
+        async with await client.start_session() as session:
+            async with session.start_transaction():
+                target = await db.users.find_one({"id": uid}, {"_id": 0, "id": 1, "role": 1}, session=session)
+                if not target:
+                    raise HTTPException(404, "მომხმარებელი ვერ მოიძებნა.")
+                if target.get("role") == "admin":
+                    await db.admin_deletion_lock.update_one(
+                        {"_id": "admin_deletion"}, {"$inc": {"version": 1}}, upsert=True, session=session,
+                    )
+                    if await db.users.count_documents({"role": "admin"}, session=session) <= 1:
+                        raise HTTPException(400, "ბოლო ადმინისტრატორის წაშლა შეუძლებელია.")
+                result = await db.users.delete_one({"id": uid}, session=session)
+                if result.deleted_count != 1:
+                    raise HTTPException(409, "Account changed concurrently; refresh and retry.")
+                await db.admin_audit_logs.insert_one({
+                    "id": str(uuid.uuid4()), "actor_id": user["id"], "actor_role": user.get("role"),
+                    "target_user_id": uid, "action": "account_deleted",
+                    "previous_value": {"role": target.get("role")}, "created_at": now_iso(),
+                }, session=session)
+                await record_account_activity(uid, "account_deleted", user["id"], session=session)
+    except PyMongoError as error:
+        logger.exception("Could not commit account deletion and audit for %s", uid)
+        raise HTTPException(503, "Account deletion could not be confirmed; refresh and check the audit log.") from error
     return {"ok": True}
+
+
+@api.get("/admin/users/{uid}")
+async def admin_user_detail(uid: str, user: dict = Depends(require_role("admin"))):
+    target = await db.users.find_one({"id": uid}, {"_id": 0, "password_hash": 0, "otp_code_hash": 0})
+    if not target:
+        raise HTTPException(404, "User not found")
+    target = admin_user_document(target, include_admin_fields=True)
+    history = await db.admin_audit_logs.find(
+        {"target_user_id": uid}, {"_id": 0}
+    ).sort("created_at", -1).to_list(100) if hasattr(db, "admin_audit_logs") else []
+    return safeguards.redact({"user": target, "status_history": target.get("account_status_history", []), "audit_log": history})
+
+
+@api.put("/admin/users/{uid}/profile")
+async def update_admin_user_profile(uid: str, body: dict, user: dict = Depends(require_role("admin"))):
+    allowed = {"admin_note", "special_terms", "individual_terms"}
+    update = {key: body[key] for key in allowed if key in body}
+    if not update:
+        raise HTTPException(400, "No supported profile fields supplied")
+    if any(not isinstance(value, str) or len(value) > 5000 for value in update.values()):
+        raise HTTPException(422, "Profile fields must be text of at most 5000 characters.")
+    try:
+        async with await client.start_session() as session:
+            async with session.start_transaction():
+                target = await db.users.find_one(
+                    {"id": uid}, {"_id": 0, "id": 1, "admin_note": 1, "special_terms": 1, "individual_terms": 1},
+                    session=session,
+                )
+                if not target:
+                    raise HTTPException(404, "User not found")
+                changed_fields = sorted(update)
+                update["profile_updated_at"] = now_iso()
+                update["profile_updated_by"] = user["id"]
+                result = await db.users.update_one({"id": uid}, {"$set": update}, session=session)
+                if result.matched_count != 1:
+                    raise HTTPException(409, "Account changed concurrently; refresh and retry.")
+                await db.admin_audit_logs.insert_one({
+                    "id": str(uuid.uuid4()), "actor_id": user["id"], "actor_name": user.get("name", ""),
+                    "actor_role": user.get("role"), "target_user_id": uid, "action": "account_profile_updated",
+                    "changed_fields": changed_fields, "created_at": now_iso(),
+                }, session=session)
+                await record_account_activity(uid, "admin_profile_updated", user["id"], session=session)
+    except PyMongoError as error:
+        logger.exception("Could not commit account profile and audit for %s", uid)
+        raise HTTPException(503, "Profile update could not be confirmed; refresh and check the audit log.") from error
+    return {"ok": True}
+
+
+@api.get("/admin/audit-logs")
+async def admin_audit_logs(limit: int = Query(100, ge=1, le=500),
+                           user: dict = Depends(require_role("admin"))):
+    logs = await db.admin_audit_logs.find({}, {"_id": 0}).sort("created_at", -1).to_list(limit)
+    return {"logs": safeguards.redact(logs), "count": len(logs)}
+
+
+@api.get("/admin/distributors")
+async def admin_distributors(status: Optional[str] = None,
+                             user: dict = Depends(require_role("admin"))):
+    query = {"role": "supplier"}
+    if status and status != "all":
+        query["status"] = status
+    distributors = await db.users.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    return [admin_user_document(row) for row in distributors]
+
+
+@api.get("/admin/distributors/{supplier_id}")
+async def admin_distributor_detail(supplier_id: str,
+                                   user: dict = Depends(require_role("admin"))):
+    distributor = await db.users.find_one(
+        {"id": supplier_id, "role": "supplier"}, {"_id": 0, "password_hash": 0, "otp_code_hash": 0}
+    )
+    if not distributor:
+        raise HTTPException(404, "Distributor not found")
+    orders = await db.orders.find(
+        {"supplier_id": supplier_id, "external_order": {"$ne": True}},
+        {"_id": 0},
+    ).to_list(10000)
+    products = await db.products.find(
+        {"supplier_id": supplier_id}, {"_id": 0}
+    ).to_list(10000)
+    connections = await db.store_distributor_connections.find(
+        {"distributor_id": supplier_id}, {"_id": 0}
+    ).to_list(10000) if hasattr(db, "store_distributor_connections") else []
+    orders = [order for order in orders if order.get("source") != "external"]
+    active_orders = [o for o in orders if o.get("status") not in ("Cancelled", "Delivered")]
+    delivered = [o for o in orders if o.get("status") == "Delivered"]
+    cancelled = [o for o in orders if o.get("status") == "Cancelled"]
+    totals = moneylib.total_sum(moneylib.order_net_total(order) for order in orders)
+    commission_accrued = moneylib.total_sum(moneylib.order_fee(order) for order in orders)
+    non_cancelled_count = len(orders) - len(cancelled)
+    return safeguards.redact({
+        "distributor": admin_user_document(distributor),
+        "financial": {
+            "order_count": len(orders),
+            "total_sales": moneylib.as_json(totals),
+            "delivered_amount": moneylib.as_json(moneylib.total_sum(moneylib.order_net_total(order) for order in delivered)),
+            "active_order_count": len(active_orders),
+            "cancelled_order_count": len(cancelled),
+            "average_order_value": moneylib.as_json(moneylib.divide(totals, non_cancelled_count)),
+            "commission_accrued": moneylib.as_json(commission_accrued),
+        },
+        "products": products,
+        "orders": orders,
+        "connections": connections,
+        "connected_store_count": len({c.get("store_id") for c in connections if c.get("store_id")}),
+    })
+
+
+@api.get("/admin/business-objects")
+async def admin_business_objects(status: Optional[str] = None,
+                                 user: dict = Depends(require_role("admin"))):
+    query = {"role": "retailer"}
+    if status and status != "all":
+        query["status"] = status
+    objects = await db.users.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    return [admin_user_document(row) for row in objects]
+
+
+@api.get("/admin/users/{uid}/overview")
+async def admin_user_overview(
+    uid: str, page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100),
+    product_page: int = Query(1, ge=1), activity_page: int = Query(1, ge=1),
+    start_date: Optional[str] = None, end_date: Optional[str] = None,
+    user: dict = Depends(require_role("admin")),
+):
+    target = await db.users.find_one({"id": uid, "role": {"$in": ["supplier", "retailer"]}}, {"_id": 0})
+    if not target:
+        raise HTTPException(404, "Business account not found.")
+    is_supplier = target["role"] == "supplier"
+    selected_range = _analytics_date_range(start_date, end_date)
+    order_query = {
+        "supplier_id" if is_supplier else "retailer_id": uid,
+        **_analytics_date_query("created_at", selected_range),
+    }
+    projection = {
+        "_id": 0, "id": 1, "order_no": 1, "supplier_id": 1, "supplier_name": 1,
+        "retailer_id": 1, "retailer_name": 1, "status": 1, "created_at": 1, "delivered_at": 1,
+        "total": 1, "amount_paid": 1, "paid_at_checkout": 1, "payment_status": 1,
+        "payment_method": 1, "service_fee": 1, "commission_amount": 1, "commission_rate": 1,
+        "fee_value": 1, "commission_status": 1, "commission_settled": 1, "invoice_id": 1, "items": 1,
+        "external_order": 1, "source": 1,
+    }
+    count = 0
+    sales = fees = moneylib.ZERO
+    async for order in db.orders.find(order_query, projection):
+        count += 1
+        if order.get("external_order") or order.get("source") == "external":
+            continue
+        sales += moneylib.order_net_total(order)
+        if order.get("status") == "Delivered":
+            fees += moneylib.order_fee(order)
+    orders = await db.orders.find(order_query, projection).sort("created_at", -1).skip(
+        (page - 1) * page_size
+    ).limit(page_size).to_list(page_size)
+    connection_key = "distributor_id" if is_supplier else "store_id"
+    partner_key = "store_id" if is_supplier else "distributor_id"
+    connections = await db.store_distributor_connections.find(
+        {connection_key: uid}, {"_id": 0}
+    ).sort("updated_at", -1).to_list(None)
+    partner_ids = list({row[partner_key] for row in connections if row.get(partner_key)})
+    partners = await db.users.find(
+        {"id": {"$in": partner_ids}}, {"_id": 0, "id": 1, "business_name": 1, "name": 1}
+    ).to_list(None) if partner_ids else []
+    partner_names = {row["id"]: row.get("business_name") or row.get("name", "") for row in partners}
+    terms_query = {"supplier_id" if is_supplier else "retailer_id": uid}
+    terms = await db.credit_terms.find(terms_query, {"_id": 0}).to_list(None)
+    audit_log = await db.admin_audit_logs.find(
+        {"target_user_id": uid}, {"_id": 0}
+    ).sort("created_at", -1).limit(100).to_list(100)
+    activity_query = {"target_user_id": uid}
+    activity_count = await db.account_activity.count_documents(activity_query)
+    activity = await db.account_activity.find(activity_query, {"_id": 0}).sort("created_at", -1).skip(
+        (activity_page - 1) * page_size
+    ).limit(page_size).to_list(page_size)
+    email_ids = [f"account-status-{entry['id']}" for entry in audit_log if entry.get("id")]
+    email_jobs = await db.account_email_outbox.find(
+        {"id": {"$in": email_ids}}, {"_id": 0, "id": 1, "status": 1, "attempts": 1}
+    ).to_list(len(email_ids)) if email_ids else []
+    email_by_id = {job["id"]: job for job in email_jobs}
+    for entry in audit_log:
+        entry["email_delivery"] = email_by_id.get(f"account-status-{entry.get('id')}")
+    terms_by_partner = {row.get("retailer_id" if is_supplier else "supplier_id"): row for row in terms}
+    for connection in connections:
+        partner_id = connection.get(partner_key)
+        connection["partner_name"] = partner_names.get(partner_id, "")
+        connection["credit_terms"] = terms_by_partner.get(partner_id)
+    debt, debt_count = await outstanding_debt({
+        "supplier_id" if is_supplier else "retailer_id": uid, "source": {"$ne": "external"},
+    })
+    products = []
+    product_count = 0
+    billing = None
+    if is_supplier:
+        product_query = {"supplier_id": uid}
+        product_count = await db.products.count_documents(product_query)
+        products = await db.products.find(product_query, {"_id": 0}).sort("name", 1).skip(
+            (product_page - 1) * page_size
+        ).limit(page_size).to_list(page_size)
+        paid = unpaid = unbilled = checkout_paid = moneylib.ZERO
+        async for invoice in db.invoices.find({"supplier_id": uid}, {"_id": 0, "amount": 1, "status": 1}):
+            if invoice.get("status") == "paid":
+                paid += moneylib.q(invoice.get("amount"))
+            else:
+                unpaid += moneylib.q(invoice.get("amount"))
+        async for order in db.orders.find({
+            "supplier_id": uid, "status": "Delivered", "external_order": {"$ne": True},
+            "source": {"$ne": "external"},
+        }, projection):
+            if order.get("commission_settled") and not order.get("invoice_id"):
+                checkout_paid += moneylib.order_fee(order)
+            elif not order.get("invoice_id"):
+                unbilled += moneylib.order_fee(order)
+        settings = await get_settings()
+        commission = resolve_commission(settings, None, target)
+        billing = {
+            "rate": commission["fee_value"],
+            "rate_source": commission["fee_source"],
+            "paid": moneylib.as_json(paid + checkout_paid),
+            "unpaid_invoices": moneylib.as_json(unpaid),
+            "unbilled_delivered": moneylib.as_json(unbilled),
+        }
+    return safeguards.redact({
+        "user": admin_user_document(target, include_admin_fields=True),
+        "summary": {
+            "order_count": count, "sales": moneylib.as_json(sales),
+            "delivered_commission": moneylib.as_json(fees),
+            "outstanding_order_balance_all_time": debt, "outstanding_order_count_all_time": debt_count,
+        },
+        "orders": orders, "products": products, "product_count": product_count,
+        "connections": connections, "billing": billing, "page": page, "product_page": product_page,
+        "page_size": page_size,
+        "status_history": target.get("account_status_history", []),
+        "audit_log": audit_log, "activity": activity, "activity_count": activity_count,
+        "activity_page": activity_page,
+    })
 
 
 async def _commission_transactional_audit():
@@ -9653,7 +10079,7 @@ async def set_user_commission(uid: str, body: CommissionIn, user: dict = Depends
             async with session.start_transaction():
                 target = await db.users.find_one(
                     {"id": uid, "role": "supplier"},
-                    {"_id": 0, "platform_commission_rate": 1}, session=session,
+                    {"_id": 0, "id": 1, "platform_commission_rate": 1}, session=session,
                 )
                 if not target:
                     raise HTTPException(404, "მომხმარებელი ვერ მოიძებნა.")
@@ -9669,6 +10095,7 @@ async def set_user_commission(uid: str, body: CommissionIn, user: dict = Depends
                     before={"rate": change["previous_rate"]}, after={"rate": rate}, session=session,
                     audit_collection=audit_collection,
                 )
+                await record_account_activity(uid, "commission_changed", user["id"], session=session)
     except PyMongoError as error:
         logger.exception("Could not save supplier commission change and audit for %s", uid)
         raise HTTPException(503, "Commission update could not be confirmed; refresh and check the audit log.") from error
@@ -9677,14 +10104,72 @@ async def set_user_commission(uid: str, body: CommissionIn, user: dict = Depends
 
 @api.put("/admin/users/{uid}/status")
 async def set_user_status(uid: str, body: StatusUpdate, user: dict = Depends(require_role("admin"))):
-    if body.status not in ("active", "pending", "suspended"):
+    if body.status not in ("active", "pending", "rejected", "suspended", "blocked", "pending_info"):
         raise HTTPException(400, "Invalid status")
-    res = await db.users.update_one({"id": uid}, {"$set": {"status": body.status}})
-    if res.matched_count == 0:
-        raise HTTPException(404, "User not found")
-    status_ka = {"active": "აქტიურია", "pending": "მოლოდინშია", "suspended": "შეჩერებულია"}[body.status]
-    await notify(uid, f"თქვენი ანგარიშის სტატუსი შეიცვალა: {status_ka}.", "account")
-    return {"ok": True}
+    if body.status in ("rejected", "pending_info") and not (body.reason or "").strip():
+        raise HTTPException(422, "A reason is required.")
+    safe_reason = safeguards.redact_text(body.reason or "")
+    status_ka = {
+        "active": "გააქტიურდა",
+        "pending": "მოლოდინშია",
+        "pending_info": "საჭიროებს დამატებით ინფორმაციას",
+        "rejected": "უარყოფილია",
+        "suspended": "შეჩერებულია",
+        "blocked": "დაბლოკილია",
+    }[body.status]
+    message = f"თქვენი ანგარიშის სტატუსი შეიცვალა: {status_ka}."
+    if body.reason:
+        message += f" მიზეზი: {body.reason}"
+    try:
+        async with await client.start_session() as session:
+            async with session.start_transaction():
+                target = await db.users.find_one(
+                    {"id": uid}, {"_id": 0, "status": 1, "name": 1, "email": 1, "role": 1}, session=session,
+                )
+                if not target:
+                    raise HTTPException(404, "User not found")
+                if target.get("role") == "admin" and body.status != "active":
+                    raise HTTPException(400, "Administrator accounts cannot be suspended or rejected.")
+                previous_status = target.get("status", "active")
+                changed_at = now_iso()
+                event_id = str(uuid.uuid4())
+                update = {
+                    "status": body.status, "active": body.status == "active", "status_updated_at": changed_at,
+                    "status_updated_by": user["id"], "status_reason": body.reason or "",
+                }
+                res = await db.users.update_one({"id": uid}, {
+                    "$set": update,
+                    "$push": {"account_status_history": {
+                        "previous_status": previous_status, "status": body.status, "reason": safe_reason,
+                        "changed_at": changed_at, "changed_by": user["id"], "changed_by_name": user.get("name", ""),
+                    }},
+                }, session=session)
+                if res.matched_count == 0:
+                    raise HTTPException(409, "Account changed concurrently; refresh and retry.")
+                await db.admin_audit_logs.insert_one({
+                    "id": event_id, "actor_id": user["id"], "actor_name": user.get("name", ""),
+                    "actor_role": user.get("role"), "target_user_id": uid, "action": f"account_status_{body.status}",
+                    "previous_value": {"status": previous_status},
+                    "new_value": {"status": body.status, "reason": safe_reason},
+                    "reason": safe_reason, "created_at": changed_at,
+                }, session=session)
+                await record_account_activity(uid, f"account_status_{body.status}", user["id"], session=session)
+                notification = await notify(
+                    uid, message, "account", notification_id=f"account-status-{event_id}",
+                    session=session, schedule_push=False,
+                )
+                if target.get("email"):
+                    await db.account_email_outbox.insert_one(
+                        account_email_outbox.make_job(
+                            event_id, uid, target["email"], message, datetime.now(timezone.utc),
+                        ), session=session,
+                    )
+    except PyMongoError as error:
+        logger.exception("Could not commit account status and audit for %s", uid)
+        raise HTTPException(503, "Account update could not be confirmed; refresh and check the audit log.") from error
+    if notification:
+        web_push.schedule(db, notification)
+    return {"ok": True, "email_status": "pending" if target.get("email") else "unavailable"}
 
 
 # ---------- messaging ----------
@@ -10834,6 +11319,7 @@ async def update_profile(body: ProfileIn, user: dict = Depends(get_current_user)
     if user.get("role") == "supplier" and upd.get("business_name"):
         await db.products.update_many({"supplier_id": user["id"]}, {"$set": {"supplier_name": upd["business_name"]}})
     updated_user = await db.users.find_one({"id": user["id"]}, {"_id": 0, "password_hash": 0})
+    await record_account_activity(user["id"], "profile_updated", user["id"])
     return public_user_document(updated_user)
 
 
@@ -10989,37 +11475,49 @@ async def write_settings(body: SettingsIn, user: dict = Depends(require_role("ad
         body.issuer_name = body.issuer_name.strip()
         body.issuer_tax_id = body.issuer_tax_id.strip()
         issuer_confirmed = True
-    current = await db.settings.find_one({"id": "platform"}, {"_id": 0}) or {}
-    current_rate = current.get("fee_value", PLATFORM_FEE_PERCENT)
-    if current.get("fee_type") != "percent":
-        current_rate = PLATFORM_FEE_PERCENT
-    new_rate = moneylib.as_json(moneylib.q(body.fee_value if body.fee_value is not None else current_rate))
-    history = list(current.get("fee_history") or [])
-    rate_source = current.get("fee_rate_source") or "default"
-    if body.fee_value is not None and (rate_source != "admin" or moneylib.q(current_rate) != moneylib.q(new_rate)):
-        history.append({
-            "previous_rate": moneylib.as_json(moneylib.q(current_rate)),
-            "rate": new_rate, "changed_at": now_iso(),
-            "changed_by": user.get("id", ""), "changed_by_name": user.get("name", ""),
-        })
-        rate_source = "admin"
-    upd = {
-        "fee_type": "percent", "fee_value": new_rate, "fee_payer": "supplier",
-        "fee_rate_source": rate_source, "fee_history": history[-100:],
-    }
-    if issuer_changed:
-        upd["issuer_confirmed"] = issuer_confirmed
-    for k in ("issuer_name", "issuer_tax_id", "issuer_iban",
-              "billing_overdue_limit", "billing_overdue_days", "billing_reminder_days",
-              "payment_provider"):
-        v = getattr(body, k)
-        if v is not None:
-            upd[k] = _encrypt_sensitive_fields({"issuer_iban": v})["issuer_iban"] if k == "issuer_iban" else v
-    if body.payment_client_id is not None:
-        upd["payment_client_id"] = body.payment_client_id.strip()
-    if body.payment_secret and body.payment_secret.strip():
-        upd["payment_secret_enc"] = encrypt_secret(body.payment_secret.strip())
-    await db.settings.update_one({"id": "platform"}, {"$set": upd}, upsert=True)
+    try:
+        async with activity_transaction() as session:
+            current = await db.settings.find_one({"id": "platform"}, {"_id": 0}, session=session) or {}
+            current_rate = current.get("fee_value", PLATFORM_FEE_PERCENT)
+            if current.get("fee_type") != "percent":
+                current_rate = PLATFORM_FEE_PERCENT
+            new_rate = moneylib.as_json(moneylib.q(body.fee_value if body.fee_value is not None else current_rate))
+            history = list(current.get("fee_history") or [])
+            rate_source = current.get("fee_rate_source") or "default"
+            if body.fee_value is not None and (rate_source != "admin" or moneylib.q(current_rate) != moneylib.q(new_rate)):
+                history.append({
+                    "previous_rate": moneylib.as_json(moneylib.q(current_rate)),
+                    "rate": new_rate, "changed_at": now_iso(),
+                    "changed_by": user.get("id", ""), "changed_by_name": user.get("name", ""),
+                })
+                rate_source = "admin"
+            upd = {
+                "fee_type": "percent", "fee_value": new_rate, "fee_payer": "supplier",
+                "fee_rate_source": rate_source, "fee_history": history[-100:],
+            }
+            if issuer_changed:
+                upd["issuer_confirmed"] = issuer_confirmed
+            for k in ("issuer_name", "issuer_tax_id", "issuer_iban",
+                      "billing_overdue_limit", "billing_overdue_days", "billing_reminder_days",
+                      "payment_provider"):
+                v = getattr(body, k)
+                if v is not None:
+                    upd[k] = _encrypt_sensitive_fields({"issuer_iban": v})["issuer_iban"] if k == "issuer_iban" else v
+            if body.payment_client_id is not None:
+                upd["payment_client_id"] = body.payment_client_id.strip()
+            if body.payment_secret and body.payment_secret.strip():
+                upd["payment_secret_enc"] = encrypt_secret(body.payment_secret.strip())
+            await db.settings.update_one({"id": "platform"}, {"$set": upd}, upsert=True, session=session)
+            await db.admin_audit_logs.insert_one({
+                "id": str(uuid.uuid4()), "actor_id": user["id"], "actor_role": user.get("role"),
+                "action": "platform_settings_updated",
+                "changed_fields": sorted(k for k in upd if k != "fee_history" and current.get(k) != upd[k]),
+                "created_at": now_iso(),
+            }, session=session)
+            await record_account_activity(user["id"], "platform_settings_updated", user["id"], session=session)
+    except PyMongoError as error:
+        logger.exception("Could not commit platform settings and audit")
+        raise HTTPException(503, "Settings update could not be confirmed; refresh and check the audit log.") from error
     return public_settings(await get_settings(), include_sensitive=True)
 
 
@@ -13149,6 +13647,9 @@ async def startup():
     await db.invoices.create_index("invoice_no", unique=True, sparse=True)
     await db.invoice_line_items.create_index([("invoice_id", 1), ("position", 1)], unique=True)
     await db.notifications.create_index("id", unique=True)
+    await db.account_email_outbox.create_index("id", unique=True)
+    await db.account_email_outbox.create_index([("status", 1), ("next_attempt_at", 1)])
+    await db.account_activity.create_index([("target_user_id", 1), ("created_at", -1)])
     await db.invoices.create_index("payment_reference_normalized", unique=True, sparse=True)
     await db.invoice_bank_transactions.create_index("transaction_id", unique=True)
     await db.users.create_index("email", unique=True)
@@ -13169,6 +13670,7 @@ async def startup():
         app.state.promo_task = asyncio.create_task(promotion_expiry_loop())
         if os.environ.get("IMAGE_BACKFILL", "1") != "0":
             app.state.image_task = asyncio.create_task(product_images.image_backfill_loop(db))
+    app.state.account_email_task = asyncio.create_task(account_email_outbox.run(db, try_send_email_detailed))
 
 
 @app.on_event("shutdown")
@@ -13182,6 +13684,9 @@ async def shutdown():
     image_task = getattr(app.state, "image_task", None)
     if image_task:
         image_task.cancel()
+    account_email_task = getattr(app.state, "account_email_task", None)
+    if account_email_task:
+        account_email_task.cancel()
     client.close()
     if audit_client is not None:
         audit_client.close()
@@ -13514,6 +14019,7 @@ async def upload_excel(
 
         operations, stock_updates, new_count, update_count, skipped_count = [], [], 0, 0, 0
         touched_ids = []
+        activity_events = []
         for item in plan:
             row, match = item["row"], item["match"]
             if new_only and match:
@@ -13562,6 +14068,7 @@ async def upload_excel(
                 ))
                 new_count += 1
             touched_ids.append(product_id)
+            activity_events.append((product_id, "product_updated" if match else "product_created"))
             if stock_amount is not None:
                 stock_updates.append((product_id, int(stock_amount), match is not None))
 
@@ -13589,6 +14096,8 @@ async def upload_excel(
                                           "product_id": product_id, "warehouse_id": selected_warehouse_id}},
                         upsert=True, session=session,
                     )
+                for product_id, action in activity_events:
+                    await record_account_activity(owner_id, action, user["id"], product_id, session=session)
 
         product_images.schedule(db, touched_ids)
         return {

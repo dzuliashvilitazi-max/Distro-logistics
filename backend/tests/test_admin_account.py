@@ -16,7 +16,7 @@ class Users:
     def __init__(self, rows=None):
         self.rows = rows or []
 
-    async def find_one(self, query, projection=None):
+    async def find_one(self, query, projection=None, session=None):
         for row in self.rows:
             if all(row.get(k) == v for k, v in query.items()):
                 return dict(row)  # copy, like a real driver
@@ -29,12 +29,12 @@ class Users:
         row = next(r for r in self.rows if all(r.get(k) == v for k, v in query.items()))
         row.update(update.get("$set", {}))
 
-    async def delete_one(self, query):
+    async def delete_one(self, query, session=None):
         original_count = len(self.rows)
         self.rows[:] = [r for r in self.rows if not all(r.get(k) == v for k, v in query.items())]
         return SimpleNamespace(deleted_count=original_count - len(self.rows))
 
-    async def count_documents(self, query):
+    async def count_documents(self, query, session=None):
         return sum(all(row.get(k) == v for k, v in query.items()) for row in self.rows)
 
 
@@ -44,6 +44,8 @@ class FakeDB:
         self.users = Users(rows)
         self.login_throttle = mongo.admin_account_test.login_throttle
         self.email_otps = mongo.admin_account_test.email_otps
+        self.account_activity = mongo.admin_account_test.account_activity
+        self.admin_audit_logs = mongo.admin_account_test.admin_audit_logs
 
 
 @pytest.fixture(autouse=True)
@@ -72,6 +74,27 @@ def test_admin_created_and_can_log_in(monkeypatch):
 
 
 def test_admin_can_delete_user_but_not_self(monkeypatch):
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        def start_transaction(self):
+            return self
+
+    class Client:
+        async def start_session(self):
+            return Session()
+
+    class Collection:
+        def __init__(self, collection):
+            self.collection = collection
+
+        async def insert_one(self, document, session=None):
+            return await self.collection.insert_one(document)
+
     db = FakeDB([
         {"id": "admin-1", "email": EMAIL, "role": "admin", "status": "active",
          "email_verified": True, "password_hash": server.hash_password(PASSWORD)},
@@ -79,6 +102,9 @@ def test_admin_can_delete_user_but_not_self(monkeypatch):
     ])
     response = login(monkeypatch, db)
     assert response.status_code == 200
+    monkeypatch.setattr(server, "client", Client())
+    db.admin_audit_logs = Collection(db.admin_audit_logs)
+    db.account_activity = Collection(db.account_activity)
     client = TestClient(server.app)
     headers = {"Authorization": f"Bearer {response.json()['token']}"}
 

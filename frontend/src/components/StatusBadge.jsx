@@ -12,6 +12,9 @@ const MAP = {
   active: "bg-delivered/10 text-delivered border-delivered/30",
   pending: "bg-processing/10 text-processing border-processing/30",
   suspended: "bg-rose-500/10 text-rose-500 border-rose-500/30",
+  rejected: "bg-rose-500/10 text-rose-500 border-rose-500/30",
+  blocked: "bg-rose-500/10 text-rose-500 border-rose-500/30",
+  pending_info: "bg-processing/10 text-processing border-processing/30",
   paid: "bg-delivered/10 text-delivered border-delivered/30",
   overdue: "bg-rose-500/10 text-rose-500 border-rose-500/30",
 };

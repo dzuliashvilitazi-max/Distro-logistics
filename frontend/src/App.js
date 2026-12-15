@@ -48,6 +48,7 @@ const DriverRoute = lazyPage(() => import("@/pages/DriverRoute"));
 const SupplierDrivers = lazyPage(() => import("@/pages/supplier/SupplierDrivers"));
 const AdminDashboard = lazyPage(() => import("@/pages/admin/AdminDashboard"));
 const AdminUsers = lazyPage(() => import("@/pages/admin/AdminUsers"));
+const AdminUserOverview = lazyPage(() => import("@/pages/admin/AdminUserOverview"));
 const AdminOrders = lazyPage(() => import("@/pages/admin/AdminOrders"));
 const AdminSettings = lazyPage(() => import("@/pages/admin/AdminSettings"));
 const AdminProductImages = lazyPage(() => import("@/pages/admin/AdminProductImages"));
@@ -157,6 +158,7 @@ function App() {
               <Route path="/admin" element={<Page roles={["admin"]}><AdminDashboard /></Page>} />
               <Route path="/admin/orders" element={<Page roles={["admin"]}><AdminOrders /></Page>} />
               <Route path="/admin/users" element={<Page roles={["admin"]}><AdminUsers /></Page>} />
+              <Route path="/admin/users/:id" element={<Page roles={["admin"]}><AdminUserOverview /></Page>} />
               <Route path="/admin/settings" element={<Page roles={["admin"]}><AdminSettings /></Page>} />
               <Route path="/admin/product-images" element={<Page roles={["admin"]}><AdminProductImages /></Page>} />
               <Route path="/admin/financials" element={<Page roles={["admin"]}><AdminFinancials /></Page>} />

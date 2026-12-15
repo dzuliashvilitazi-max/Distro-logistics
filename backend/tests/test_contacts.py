@@ -116,6 +116,7 @@ def setup_contact_test(monkeypatch):
         "terms_acceptances": MemoryCollection(),
         "support_tickets": MemoryCollection(),
         "notifications": MemoryCollection(),
+        "account_activity": MemoryCollection(),
     })())
     server.app.dependency_overrides[server.get_current_user] = lambda: owner
     return TestClient(server.app), owner

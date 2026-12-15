@@ -27,6 +27,7 @@ def auth_client(monkeypatch):
         users=MemoryCollection(),
         terms_acceptances=MemoryCollection(),
         store_branches=MemoryCollection(),
+        account_activity=MemoryCollection(),
     )
     issued_emails = []
 

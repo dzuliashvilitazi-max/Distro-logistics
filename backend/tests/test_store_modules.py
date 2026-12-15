@@ -166,7 +166,7 @@ def _install(monkeypatch, user):
             {"id": retailer_id, "role": "retailer", "business_name": "Store"},
             {"id": supplier_id, "role": "supplier", "business_name": "Supplier"},
         ]),
-        "credit_terms": Collection(),
+        "credit_terms": Collection(), "account_activity": Collection(),
     })()
     monkeypatch.setattr(server, "db", db)
     server.app.dependency_overrides[server.get_current_user] = lambda: user
@@ -281,6 +281,8 @@ def test_profile_email_updates_independently_and_checks_uniqueness(monkeypatch):
         assert response.json()["accountant_email"] == "accountant@example.com"
         assert db.users.rows[0]["email_verified"] is False
         assert db.users.rows[0]["accountant_email"] == "accountant@example.com"
+        assert db.account_activity.rows[-1]["action"] == "profile_updated"
+        assert "newowner@example.com" not in str(db.account_activity.rows[-1])
 
         login = client.post("/api/auth/login", json={"email": "newowner@example.com", "password": "password"})
         assert login.status_code == 403

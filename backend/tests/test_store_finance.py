@@ -151,7 +151,7 @@ def _setup(monkeypatch, role):
     }
     monkeypatch.setattr(server, "db", type("MemoryDB", (), {
         "orders": orders, "credit_terms": terms, "users": users,
-        "financial_audit_logs": _Collection(),
+        "financial_audit_logs": _Collection(), "account_activity": _Collection(),
     })())
     server.app.dependency_overrides[server.get_current_user] = lambda: current_user
     return TestClient(server.app), orders, terms

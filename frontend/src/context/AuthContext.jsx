@@ -48,8 +48,11 @@ export function AuthProvider({ children }) {
 
   const verifyOtp = async (email, code) => {
     const { data } = await api.post("/auth/verify-otp", { email, code });
-    applyAuth(data);
-    return data.user;
+    if (data.token) {
+      applyAuth(data);
+      return data.user;
+    }
+    return { ...data.user, approval_pending: true, approval_message: data.message };
   };
 
   const resendOtp = async (email) => {

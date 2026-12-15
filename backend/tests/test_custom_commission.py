@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from mongomock_motor import AsyncMongoMockClient
@@ -9,6 +10,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 
 PLATFORM = {"fee_type": "percent", "fee_value": 3.0, "fee_payer": "supplier"}
+
+
+@pytest.fixture
+def settings_transaction(monkeypatch):
+    @asynccontextmanager
+    async def transaction():
+        yield None
+
+    monkeypatch.setattr(server, "activity_transaction", transaction)
 
 
 def test_platform_default_without_custom_commission():
@@ -86,7 +96,7 @@ def test_legacy_percent_setting_preserves_admin_rate_provenance(monkeypatch, sto
     assert settings["fee_rate_source"] == expected_source
 
 
-def test_admin_rate_change_is_audited_and_issuer_save_preserves_rate(monkeypatch):
+def test_admin_rate_change_is_audited_and_issuer_save_preserves_rate(monkeypatch, settings_transaction):
     database = AsyncMongoMockClient()["admin_commission_rate_test"]
     monkeypatch.setattr(server, "db", database)
     admin = {"id": "admin-1", "name": "Admin"}
@@ -106,7 +116,7 @@ def test_admin_rate_change_is_audited_and_issuer_save_preserves_rate(monkeypatch
     assert len(after_issuer_change["fee_history"]) == 1
 
 
-def test_issuer_must_be_confirmed_and_is_not_overwritten(monkeypatch):
+def test_issuer_must_be_confirmed_and_is_not_overwritten(monkeypatch, settings_transaction):
     database = AsyncMongoMockClient()["issuer_configuration_test"]
     monkeypatch.setattr(server, "db", database)
     admin = {"id": "admin", "name": "Admin"}

@@ -8,6 +8,7 @@ import httpx
 from pymongo.errors import OperationFailure
 
 import server
+from conftest import validate_temporary_database
 
 
 @pytest.mark.skipif(
@@ -21,6 +22,7 @@ def test_manual_invoice_summary_and_concurrent_generation():
             server.mongo_url, **server.safeguards.mongo_client_options(server.mongo_url, os.environ),
         )
         database = test_client[f"fi_{uuid.uuid4().hex}"]
+        validate_temporary_database(database.name, "fi_")
         collections = (
             "users", "settings", "orders", "invoices", "commission_ledger",
             "notifications", "invoice_email_attempts", "products", "inventory_movements",
@@ -306,7 +308,9 @@ def test_commission_audit_transaction_and_failed_audit_rollback():
         )
         database = test_client[f"fi_{uuid.uuid4().hex}"]
         audit_database = test_audit_client[f"fa_{uuid.uuid4().hex}"]
-        collections = ("users", "orders", "financial_audit_logs")
+        validate_temporary_database(database.name, "fi_")
+        validate_temporary_database(audit_database.name, "fa_")
+        collections = ("users", "orders", "financial_audit_logs", "account_activity")
         try:
             for name in collections:
                 await database.create_collection(name)
@@ -410,6 +414,7 @@ def test_invoice_size_guards_leave_database_unchanged():
         options["compressors"] = "zlib"
         test_client = server.AsyncIOMotorClient(server.mongo_url, **options)
         database = test_client[f"fg_{uuid.uuid4().hex}"]
+        validate_temporary_database(database.name, "fg_")
         collections = ("users", "settings", "orders", "invoices", "commission_ledger", "invoice_line_items")
         try:
             for name in collections:

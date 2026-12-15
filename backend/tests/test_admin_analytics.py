@@ -7,7 +7,13 @@ from mongomock_motor import AsyncMongoMockClient
 import server
 
 NOW = datetime.now(timezone.utc)
-THIS = NOW.strftime("%Y-%m")
+THIS = NOW.astimezone(server.moneylib.PLATFORM_TZ).strftime("%Y-%m")
+
+
+class FixedDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
 
 
 def order(oid, status, total, fee, retailer, supplier, created=None, **extra):
@@ -19,6 +25,7 @@ def order(oid, status, total, fee, retailer, supplier, created=None, **extra):
 def client(monkeypatch):
     db = AsyncMongoMockClient()["analytics_test"]
     monkeypatch.setattr(server, "db", db)
+    monkeypatch.setattr(server, "datetime", FixedDatetime)
     users = [
         {"id": "admin", "role": "admin", "created_at": NOW.isoformat()},
         {"id": "r1", "role": "retailer", "created_at": NOW.isoformat()},
@@ -104,9 +111,20 @@ def test_daily_aggregation_uses_recorded_commission_amount(client):
     )))
     body = client.get("/api/admin/analytics/overview", params={"granularity": "daily", "days": 7}).json()
     assert len(body["series"]) == 7
-    assert body["series"][-1]["month"] == NOW.strftime("%Y-%m-%d")
+    assert body["series"][-1]["month"] == NOW.astimezone(server.moneylib.PLATFORM_TZ).strftime("%Y-%m-%d")
     assert body["series"][-1]["gmv"] == 700.0
     assert body["series"][-1]["revenue"] == 38.0
+
+
+def test_daily_analytics_excludes_returned_items_from_sales_and_fees(client):
+    import asyncio
+    asyncio.run(server.db.orders.insert_one(order(
+        "returned", "Delivered", 100.0, 5.0, "r1", "s1",
+        items=[{"returned_quantity": 1, "unit_price": 20}],
+    )))
+    body = client.get("/api/admin/analytics/overview", params={"granularity": "daily", "days": 7}).json()
+    assert body["series"][-1]["gmv"] == 680.0
+    assert body["series"][-1]["revenue"] == 34.0
 
 
 def test_summary_and_year_filter(client):

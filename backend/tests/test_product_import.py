@@ -1,12 +1,16 @@
 import asyncio
 import copy
 import json
+import os
+import re
 import sys
 import uuid
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlparse
 
+import pytest
 from fastapi import UploadFile
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
@@ -39,7 +43,7 @@ class _Products:
     async def find_one(self, query, projection=None):
         return next((copy.deepcopy(row) for row in self.rows if all(row.get(key) == value for key, value in query.items())), None)
 
-    async def insert_one(self, doc):
+    async def insert_one(self, doc, session=None):
         self.rows.append(copy.deepcopy(doc))
 
     async def update_one(self, query, update):
@@ -81,6 +85,7 @@ class _MemoryDB:
     def __init__(self):
         self.products = _Products()
         self.categories = _Categories()
+        self.account_activity = _Products()
 
 
 class _Session:
@@ -439,6 +444,9 @@ def test_manual_product_crud_persists_and_checks_supplier_ownership():
         assert updated.json()["moq"] == 3
         assert updated.json()["category_id"] == created.json()["category_id"]
         assert updated.json()["image"] == created.json()["image"]
+        assert [(event["action"], event["entity_id"]) for event in database.account_activity.rows] == [
+            ("product_created", product_id), ("product_updated", product_id),
+        ]
 
         server.app.dependency_overrides[server.get_current_user] = lambda: {
             "id": "different-supplier", "role": "supplier", "business_name": "Other",
@@ -465,7 +473,16 @@ def test_supplier_role_is_required_for_import_and_product_creation():
         }).status_code == 403
 
 
+@pytest.mark.skipif(
+    os.environ.get("PRODUCT_IMPORT_REAL_MONGO_TESTS") != "1",
+    reason="Requires an explicitly enabled isolated local MongoDB test database.",
+)
 def test_real_mongodb_import_refresh_reimport_and_preserve_other_products():
+    parsed = urlparse(server.mongo_url)
+    if (parsed.scheme != "mongodb" or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+            or not re.fullmatch(r"distro_test_[0-9a-f]{32}", server.db.name)):
+        pytest.fail("Product import integration tests require a dedicated loopback test database.")
+
     async def run():
         await server.client.admin.command("ping")
         supplier_id = f"import-test-{uuid.uuid4().hex}"
@@ -531,8 +548,14 @@ def test_real_mongodb_import_refresh_reimport_and_preserve_other_products():
                 assert imported["price_per_unit"] == 3.5
                 assert imported["stock"] == 18
                 assert any(product["id"] == unrelated_id for product in final_products)
+                events = await server.db.account_activity.find({
+                    "target_user_id": supplier_id, "entity_id": imported["id"],
+                }).to_list(None)
+                assert {event["action"] for event in events} == {"product_created", "product_updated"}
         finally:
             await server.db.products.delete_many({"supplier_id": supplier_id})
+            await server.db.categories.delete_many({"business_id": supplier_id})
+            await server.db.account_activity.delete_many({"target_user_id": supplier_id})
             server.app.dependency_overrides.pop(server.get_current_user, None)
 
     asyncio.run(run())
