@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { StatusBadge } from "@/components/StatusBadge";
 import ProductImage from "@/components/ProductImage";
 import { toast } from "sonner";
+import { useI18n } from "@/context/I18nContext";
 
 const money = (value) => value == null ? "—" : `₾${Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
 const text = (value) => value == null || value === "" ? "—" : String(value);
@@ -15,6 +16,7 @@ function Section({ title, children }) {
 }
 
 export default function AdminUserOverview() {
+  const { t } = useI18n();
   const { id } = useParams();
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -142,7 +144,11 @@ export default function AdminUserOverview() {
       <div className="space-y-2 text-sm">{data.connections.map((connection) => <div key={connection.id} className="rounded border border-border p-3">
         <Link className="font-semibold text-primary hover:underline" to={`/admin/users/${encodeURIComponent(supplier ? connection.store_id : connection.distributor_id)}`}>{connection.partner_name || (supplier ? connection.store_id : connection.distributor_id)}</Link>
         <span> · {text(connection.status)}</span>
-        {connection.credit_terms && <p className="mt-1 text-muted-foreground">საკრედიტო ლიმიტი: {money(connection.credit_terms.credit_limit)} · ვადა: {text(connection.credit_terms.payment_due_days)} დღე</p>}
+        {connection.credit_terms && <p className="mt-1 text-muted-foreground">
+          {connection.credit_terms.consignment_enabled === false ? t("finance.consignmentDisabled") : t("finance.consignmentEnabled")} ·
+          {" "}{t("finance.creditLimit")}: {connection.credit_terms.credit_limit == null ? t("finance.unlimited") : money(connection.credit_terms.credit_limit)} ·
+          {" "}{t("finance.paymentTerms")}: {connection.credit_terms.payment_due_days == null ? t("finance.noDeadline") : t("finance.termsDays").replace("{count}", text(connection.credit_terms.payment_due_days))}
+        </p>}
       </div>)}</div>
     </Section>
     <Section title="ადმინისტრაციული შენიშვნები">

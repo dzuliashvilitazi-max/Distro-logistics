@@ -16,6 +16,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import StoreOfferPrice from "@/components/StoreOfferPrice";
 import { canAddStock } from "@/lib/stockStatus.mjs";
+import { groupCartItemsBySupplier, isBelowMinimumOrder } from "@/lib/cartOrderGroups.mjs";
 
 const PAY_ICON = { cash: Banknote, tbc: CreditCard, bog: CreditCard, consignment: FileClock, bank_transfer: Banknote };
 
@@ -84,18 +85,19 @@ export default function Cart() {
   const invalidStock = lines.some((line) => !canAddStock(line.stock, line.quantity));
   const total = lines.reduce((s, l) => s + l.subtotal, 0);
   const pricesReady = !refreshingPrices && !priceRefreshError && unavailableProductIds.length === 0;
-  const groups = useMemo(() => {
-    const bySupplier = new Map();
-    for (const l of lines) {
-      if (!bySupplier.has(l.supplier_id)) bySupplier.set(l.supplier_id, { id: l.supplier_id, name: l.supplier_name, lines: [], subtotal: 0 });
-      const group = bySupplier.get(l.supplier_id);
-      group.lines.push(l);
-      group.subtotal += l.subtotal;
-    }
-    return [...bySupplier.values()];
-  }, [lines]);
+  const groups = useMemo(() => groupCartItemsBySupplier(lines), [lines]);
+  const belowMinimumOrder = groups.some(isBelowMinimumOrder);
+  const consignmentUnavailable = groups.some((group) => !group.consignmentEnabled);
 
   const checkout = async () => {
+    if (belowMinimumOrder) {
+      toast.error(t("checkout.minimumNotMet"));
+      return;
+    }
+    if (payment === "consignment" && consignmentUnavailable) {
+      toast.error(t("checkout.consignmentUnavailable"));
+      return;
+    }
     if (!address.trim()) { toast.error(t("checkout.enterAddress")); return; }
     const locationLat = activeBranch?.lat ?? activeBranch?.route_coordinates?.lat;
     const locationLng = activeBranch?.lng ?? activeBranch?.route_coordinates?.lng ?? activeBranch?.route_coordinates?.lon;
@@ -134,8 +136,18 @@ export default function Cart() {
         window.location.assign(data.redirect_url);
         return;
       }
-      const { data } = await api.post("/orders", payload);
+      let config;
+      if (payment === "consignment") {
+        const storageKey = `distro-consignment-checkout:${user.id}`;
+        const fingerprint = JSON.stringify(payload);
+        const previous = JSON.parse(sessionStorage.getItem(storageKey) || "null");
+        const key = previous?.fingerprint === fingerprint ? previous.key : crypto.randomUUID();
+        sessionStorage.setItem(storageKey, JSON.stringify({ fingerprint, key }));
+        config = { headers: { "Idempotency-Key": key } };
+      }
+      const { data } = await api.post("/orders", payload, config);
       clear();
+      if (payment === "consignment") sessionStorage.removeItem(`distro-consignment-checkout:${user.id}`);
       if (payment === "bank_transfer") {
         setRecentOrders(data.orders || []);
         const refs = data.orders.map((order) => order.payment_reference).filter(Boolean).join(", ");
@@ -146,7 +158,10 @@ export default function Cart() {
       }
       navigate("/orders");
     } catch (err) {
-      const detail = formatApiError(err.response?.data?.detail);
+      const rawDetail = err.response?.data?.detail;
+      const detail = rawDetail?.code === "MINIMUM_ORDER_NOT_MET"
+        ? `${t("checkout.minimumNotMet")} ${t("checkout.remaining")}: ₾${Number(rawDetail.missing).toFixed(2)}`
+        : formatApiError(rawDetail);
       if (/bank account missing/i.test(detail)) toast.error(detail, { duration: 10000 });
       else toast.error(detail);
     } finally { setPlacing(false); }
@@ -207,6 +222,14 @@ export default function Cart() {
                 <h2 className="text-sm font-semibold">{group.name}</h2>
                 <span className="font-mono text-xs text-muted-foreground" data-testid={`cart-group-total-${group.id}`}>{pricesReady ? `₾${group.subtotal.toFixed(2)}` : "—"}</span>
               </div>
+              {pricesReady && group.minimum !== null && <p className="px-4 text-xs text-muted-foreground">
+                {t("checkout.minimum")}: ₾{(group.minimum / 100).toFixed(2)} · {t("checkout.subtotal")}: ₾{(group.subtotalCents / 100).toFixed(2)} · {t("checkout.remaining")}: ₾{(Math.max(0, group.minimum - group.subtotalCents) / 100).toFixed(2)}
+              </p>}
+              {pricesReady && <p className="px-4 text-xs text-muted-foreground" data-testid={`cart-consignment-terms-${group.id}`}>
+                {group.consignmentEnabled
+                  ? `${t("payment.consignment")}: ${t("finance.creditLimit")} ${group.consignmentCreditLimit == null ? t("finance.unlimited") : `₾${Number(group.consignmentCreditLimit).toFixed(2)}`} · ${t("finance.paymentTerms")} ${group.consignmentPaymentDueDays == null ? t("finance.noDeadline") : t("finance.termsDays").replace("{count}", String(group.consignmentPaymentDueDays))}`
+                  : t("finance.consignmentDisabled")}
+              </p>}
           {group.lines.map((l) => (
             <div key={l.product_id} data-testid={`cart-item-${l.product_id}`} className="flex gap-4 rounded-xl border border-border bg-card p-4">
               <ProductImage image={l.image} name={l.name} alt={l.name} className="h-20 w-20 shrink-0 rounded-lg border border-border object-cover" />
@@ -253,9 +276,12 @@ export default function Cart() {
                   const Icon = PAY_ICON[m];
                   const active = payment === m;
                   return (
-                    <button type="button" key={m} onClick={() => setPayment(m)} data-testid={`payment-option-${m}`}
+                    <button type="button" key={m} onClick={() => setPayment(m)}
+                      disabled={m === "consignment" && consignmentUnavailable}
+                      data-testid={`payment-option-${m}`}
                       className={cn("flex w-full items-center gap-3 rounded-lg border-2 px-3 py-2.5 text-left transition-colors duration-200",
-                        active ? "border-primary bg-primary/5" : "border-border hover:border-primary/40")}>
+                        active ? "border-primary bg-primary/5" : "border-border hover:border-primary/40",
+                        m === "consignment" && consignmentUnavailable && "cursor-not-allowed opacity-50")}>
                       <Icon className={cn("h-5 w-5 shrink-0", active ? "text-primary" : "text-muted-foreground")} />
                       <span className="text-sm font-medium">{t(`payment.${m}`)}</span>
                       <span className={cn("ml-auto h-4 w-4 rounded-full border-2", active ? "border-primary bg-primary" : "border-muted-foreground")} />
@@ -268,11 +294,12 @@ export default function Cart() {
             <div className="border-t border-border pt-3">
               {priceRefreshError && <p className="mb-2 text-sm text-rose-500" role="alert">{priceRefreshError}<Button type="button" size="sm" variant="outline" className="ml-2" onClick={refreshCartPrices}>ხელახლა ცდა</Button></p>}
               {refreshingPrices && <p className="mb-2 text-xs text-muted-foreground" role="status">მიმდინარე ფასები ახლდება...</p>}
+              {pricesReady && belowMinimumOrder && <p className="mb-2 text-sm text-rose-500" role="alert">{t("checkout.minimumNotMet")}</p>}
               <div className="flex items-center justify-between text-sm text-muted-foreground"><span>{t("checkout.items")}</span><span>{lines.length}</span></div>
               {groups.length > 1 && <p className="mt-1 text-xs text-muted-foreground" data-testid="multi-distributor-notice">კალათა შეიცავს {groups.length} დისტრიბუტორის პროდუქტებს; თითოეულს ცალკე შეკვეთა გაეგზავნება.</p>}
               <div className="mt-2 flex items-center justify-between"><span className="text-base font-semibold">{t("checkout.orderTotal")}</span><span className="text-2xl font-extrabold" data-testid="cart-total">{pricesReady ? `₾${total.toFixed(2)}` : "—"}</span></div>
             </div>
-            <Button className="h-12 w-full text-base" onClick={checkout} disabled={placing || refreshingPrices || Boolean(priceRefreshError) || unavailableProductIds.length > 0 || invalidStock} data-testid="place-order-btn">
+            <Button className="h-12 w-full text-base" onClick={checkout} disabled={placing || refreshingPrices || Boolean(priceRefreshError) || unavailableProductIds.length > 0 || invalidStock || belowMinimumOrder} data-testid="place-order-btn">
               {placing || refreshingPrices ? <Loader2 className="h-5 w-5 animate-spin" /> : <><Truck className="mr-2 h-5 w-5" /> {t("checkout.placeOrder")}</>}
             </Button>
           </div>

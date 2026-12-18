@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import asyncio
 import sys
 from pathlib import Path
+import pytest
 from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
 
@@ -85,6 +86,118 @@ def test_store_management_returns_existing_stats_debt_and_is_supplier_scoped(mon
             **SUPPLIER, "id": "supplier-2",
         }
         assert client.get("/api/supplier/stores/store-1/management").status_code == 404
+    finally:
+        teardown_function()
+
+
+def test_available_credit_includes_all_warehouses(monkeypatch):
+    client, database, _sent_sms = install(monkeypatch)
+    asyncio.run(database.orders.update_one(
+        {"id": "delivered-1"}, {"$set": {"warehouse_id": "w1"}},
+    ))
+    asyncio.run(database.orders.insert_one({
+        "id": "other-warehouse", "supplier_id": "supplier-1", "retailer_id": "store-1",
+        "warehouse_id": "w2", "status": "Pending", "payment_method": "consignment",
+        "total": 30, "amount_paid": 0, "created_at": datetime.now(timezone.utc).isoformat(),
+    }))
+    monkeypatch.setattr(server, "supplier_warehouse_id", lambda *_args: asyncio.sleep(0, result="w1"))
+    try:
+        accounts = client.get("/api/supplier/credit-accounts")
+        assert accounts.status_code == 200, accounts.text
+        account = next(row for row in accounts.json() if row["retailer_id"] == "store-1")
+        snapshot = client.get("/api/supplier/stores/store-1/management")
+        assert snapshot.status_code == 200, snapshot.text
+        assert account["available_credit"] == snapshot.json()["credit"]["available_credit"] == 390
+        assert asyncio.run(server._consignment_outstanding_for_store("supplier-1", "store-1")) == 110
+    finally:
+        teardown_function()
+
+
+def test_payment_audit_failure_does_not_duplicate_retry(monkeypatch):
+    _client, database, _sent_sms = install(monkeypatch)
+    calls = 0
+    original_log = server.log_financial_event
+
+    class Collection:
+        def __init__(self, collection):
+            self.collection = collection
+
+        def __getattr__(self, name):
+            method = getattr(self.collection, name)
+            if name not in {"find_one", "update_one", "insert_one"}:
+                return method
+
+            async def call(*args, **kwargs):
+                kwargs.pop("session", None)
+                return await method(*args, **kwargs)
+            return call
+
+    class Database:
+        def __getattr__(self, name):
+            return Collection(database[name])
+
+        def __getitem__(self, name):
+            return Collection(database[name])
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def with_transaction(self, callback):
+            names = ("orders", "financial_audit_logs", "idempotency_keys", "order_payment_requests")
+            before = {name: await database[name].find({}).to_list(None) for name in names}
+            try:
+                return await callback(self)
+            except Exception:
+                for name in names:
+                    await database[name].delete_many({})
+                    if before[name]:
+                        await database[name].insert_many(before[name])
+                raise
+
+    class Client:
+        async def start_session(self):
+            return Session()
+
+    async def fail_once(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("Injected audit failure")
+        return await original_log(*_args, **_kwargs)
+
+    monkeypatch.setattr(server, "db", Database())
+    monkeypatch.setattr(server, "client", Client())
+    monkeypatch.setattr(server, "audit_db", None)
+    monkeypatch.setattr(server, "log_financial_event", fail_once)
+    client = TestClient(server.app, raise_server_exceptions=False)
+    headers = {"Idempotency-Key": "payment-audit-failure"}
+    try:
+        first = client.post("/api/supplier/orders/delivered-1/payments",
+                            json={"amount": 20, "method": "cash"}, headers=headers)
+        assert first.status_code == 500
+        retry = client.post("/api/supplier/orders/delivered-1/payments",
+                            json={"amount": 20, "method": "cash"}, headers=headers)
+        assert retry.status_code == 200
+        replay = client.post("/api/supplier/orders/delivered-1/payments",
+                             json={"amount": 20, "method": "cash"}, headers=headers)
+        assert replay.status_code == 200
+        assert replay.json() == retry.json()
+        order = asyncio.run(database.orders.find_one({"id": "delivered-1"}))
+        assert order["amount_paid"] == 40
+        assert len(order["payment_entries"]) == 1
+        assert asyncio.run(database.financial_audit_logs.count_documents({"action": "payment_recorded"})) == 1
+        changed = client.post("/api/supplier/orders/delivered-1/payments",
+                              json={"amount": 10, "method": "cash"}, headers=headers)
+        assert changed.status_code == 422
+        distinct = client.post("/api/supplier/orders/delivered-1/payments",
+                               json={"amount": 20, "method": "cash"},
+                               headers={"Idempotency-Key": "second-legitimate-payment"})
+        assert distinct.status_code == 200
+        assert asyncio.run(database.financial_audit_logs.count_documents({"action": "payment_recorded"})) == 2
     finally:
         teardown_function()
 

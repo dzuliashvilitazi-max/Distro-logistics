@@ -233,6 +233,11 @@ def test_retailer_product_catalog_only_returns_stock_from_serving_warehouses(mon
 
 def test_cart_refresh_uses_selected_branch_warehouse_and_preserves_unknown_stock(monkeypatch):
     db = type("MemoryDB", (), {
+        "users": Collection([
+            {"id": "supplier-1", "role": "supplier", "minimum_order_enabled": True,
+             "minimum_order_amount": "200.00"},
+        ]),
+        "credit_terms": Collection([]),
         "supplier_warehouses": Collection([
             {"id": "tbilisi", "supplier_id": "supplier-1", "servedCities": ["თბილისი"], "active": True},
             {"id": "batumi", "supplier_id": "supplier-1", "servedCities": ["ბათუმი"], "active": True},
@@ -259,6 +264,8 @@ def test_cart_refresh_uses_selected_branch_warehouse_and_preserves_unknown_stock
         user={"id": "store-1", "role": "retailer"},
     ))
     assert {product["id"]: product["stock"] for product in products} == {"product-1": 0, "product-2": None}
+    assert all(product["minimum_order_enabled"] and product["minimum_order_amount"] == "200.00"
+               for product in products)
 
 
 def test_concurrent_reservations_cannot_oversell(monkeypatch):

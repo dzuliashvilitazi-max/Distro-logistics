@@ -82,6 +82,7 @@ def setup(monkeypatch, existing_offers=()):
             "status": "APPROVED", "discount_percent": 0,
         }]),
         custom_prices=Collection(),
+        credit_terms=Collection(),
         product_offers=Collection(existing_offers),
         product_offer_history=Collection(),
         notifications=Collection(),
@@ -171,5 +172,19 @@ def test_cart_price_refresh_returns_store_specific_active_offer(monkeypatch):
         assert product["active_offer_applied"] is True
         assert product["active_offer"]["regular_price"] == 10.0
         assert product["active_offer"]["offer_price"] == 6.5
+    finally:
+        teardown_function()
+
+
+def test_cart_price_refresh_rejects_duplicate_consignment_terms(monkeypatch):
+    client, database = setup(monkeypatch)
+    database.credit_terms.rows.extend([
+        {"supplier_id": SUPPLIER["id"], "retailer_id": STORE["id"], "consignment_enabled": True},
+        {"supplier_id": SUPPLIER["id"], "retailer_id": STORE["id"], "consignment_enabled": False},
+    ])
+    server.app.dependency_overrides[server.get_current_user] = lambda: STORE
+    try:
+        response = client.post("/api/cart/prices", json={"product_ids": [PRODUCT["id"]]})
+        assert response.status_code == 409
     finally:
         teardown_function()

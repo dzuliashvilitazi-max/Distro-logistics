@@ -6,6 +6,8 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ArrowLeft, Ban, CheckCircle2, Clock3, Loader2, Mail, MapPin, Phone, RefreshCw, Save, Tags } from "lucide-react";
 import { toast } from "sonner";
+import { useI18n } from "@/context/I18nContext";
+import { creditTermsForm, parseCreditTerms } from "@/lib/creditTerms.mjs";
 
 const money = (value) => `₾${Number(value || 0).toFixed(2)}`;
 
@@ -21,10 +23,13 @@ function smsMessage(status) {
 }
 
 export default function SupplierStoreManagement({ connection, onBack, onManagePricing, refreshToken = 0, onChanged }) {
+  const { t } = useI18n();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [terms, setTerms] = useState({ credit_limit: "0", payment_due_days: "14" });
+  const [terms, setTerms] = useState({
+    consignment_enabled: false, credit_limit: "", payment_due_days: "",
+  });
   const [savingTerms, setSavingTerms] = useState(false);
   const [freezeOpen, setFreezeOpen] = useState(false);
   const [reasonCode, setReasonCode] = useState("overdue");
@@ -37,8 +42,8 @@ export default function SupplierStoreManagement({ connection, onBack, onManagePr
       const { data: result } = await api.get(`/supplier/stores/${encodeURIComponent(connection.store_id)}/management`);
       setData(result);
       setTerms({
-        credit_limit: String(result.credit.credit_limit ?? 0),
-        payment_due_days: String(result.credit.payment_due_days ?? 14),
+        consignment_enabled: result.credit.consignment_enabled === true,
+        ...creditTermsForm(result.credit),
       });
       setError("");
     } catch (requestError) {
@@ -52,19 +57,21 @@ export default function SupplierStoreManagement({ connection, onBack, onManagePr
 
   const saveTerms = async (event) => {
     event.preventDefault();
-    const creditLimit = Number(terms.credit_limit);
-    const dueDays = Number(terms.payment_due_days);
-    if (!Number.isFinite(creditLimit) || creditLimit < 0 || !Number.isInteger(dueDays) || dueDays < 1 || dueDays > 365) {
-      toast.error("შეიყვანეთ სწორი საკრედიტო ლიმიტი და გადახდის ვადა (1-365 დღე).");
+    let creditTerms;
+    try {
+      creditTerms = parseCreditTerms(terms);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      toast.error(t("finance.invalidCreditTerms"));
       return;
     }
     setSavingTerms(true);
     try {
       await api.put(`/supplier/stores/${encodeURIComponent(connection.store_id)}/credit`, {
-        credit_limit: creditLimit,
-        payment_due_days: dueDays,
+        consignment_enabled: terms.consignment_enabled,
+        ...creditTerms,
       });
-      toast.success("მაღაზიის პირობები შენახულია.");
+      toast.success(t("finance.termsSaved"));
       await load();
       onChanged?.();
     } catch (requestError) {
@@ -185,12 +192,20 @@ export default function SupplierStoreManagement({ connection, onBack, onManagePr
                 <div className="grid grid-cols-2 gap-3 text-sm">
                   <div className="rounded-md bg-secondary/40 p-3"><p className="text-xs text-muted-foreground">მიმდინარე დავალიანება</p><p className="mt-1 font-mono font-semibold">{money(data.credit.outstanding_balance)}</p></div>
                   <div className={`rounded-md p-3 ${overdue > 0 ? "bg-rose-500/10" : "bg-secondary/40"}`}><p className="text-xs text-muted-foreground">ვადაგადაცილებული</p><p className={`mt-1 font-mono font-semibold ${overdue > 0 ? "text-rose-500" : ""}`}>{money(overdue)}</p></div>
+                  <div className="rounded-md bg-secondary/40 p-3"><p className="text-xs text-muted-foreground">{t("finance.creditLimit")}</p><p className="mt-1 font-mono font-semibold">{data.credit.credit_limit == null ? t("finance.unlimited") : money(data.credit.credit_limit)}</p></div>
+                  <div className="rounded-md bg-secondary/40 p-3"><p className="text-xs text-muted-foreground">{t("finance.availableCredit")}</p><p className="mt-1 font-mono font-semibold">{data.credit.available_credit == null ? t("finance.unlimited") : money(data.credit.available_credit)}</p></div>
                 </div>
                 {data.credit.due_orders.length > 0 && <ul className="space-y-1 text-xs text-muted-foreground">{data.credit.due_orders.slice(0, 5).map((order) => <li key={order.id} className="flex flex-wrap justify-between gap-2"><span>{order.order_no} · ვადა {dateTime(order.payment_due_date)}</span><span className={order.overdue ? "text-rose-500" : ""}>{money(order.balance_due)} · {order.payment_status}</span></li>)}</ul>}
                 <form onSubmit={saveTerms} className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
-                  <label className="space-y-1 text-xs text-muted-foreground">საკრედიტო ლიმიტი (₾)<Input type="number" min="0" step="0.01" value={terms.credit_limit} onChange={(event) => setTerms((current) => ({ ...current, credit_limit: event.target.value }))} /></label>
-                  <label className="space-y-1 text-xs text-muted-foreground">გადახდის ვადა (დღე)<Input type="number" min="1" max="365" step="1" value={terms.payment_due_days} onChange={(event) => setTerms((current) => ({ ...current, payment_due_days: event.target.value }))} /></label>
-                  <Button type="submit" disabled={savingTerms}><Save className="mr-1.5 h-4 w-4" />პირობების შენახვა</Button>
+                  <label className="col-span-full flex items-center gap-2 text-sm text-foreground">
+                    <input type="checkbox" checked={terms.consignment_enabled}
+                      onChange={(event) => setTerms((current) => ({ ...current, consignment_enabled: event.target.checked }))}
+                      data-testid="store-consignment-enabled" />
+                    {t("finance.enableForStore")}
+                  </label>
+                  <label className="space-y-1 text-xs text-muted-foreground">{t("finance.creditLimit")} (₾, {t("finance.emptyUnlimited")})<Input type="number" min="0" max="100000000" step="0.01" value={terms.credit_limit} onChange={(event) => setTerms((current) => ({ ...current, credit_limit: event.target.value }))} data-testid="store-credit-limit" /></label>
+                  <label className="space-y-1 text-xs text-muted-foreground">{t("finance.paymentTerms")} ({t("finance.emptyNoDeadline")})<Input type="number" min="1" max="365" step="1" value={terms.payment_due_days} onChange={(event) => setTerms((current) => ({ ...current, payment_due_days: event.target.value }))} data-testid="store-payment-due-days" /></label>
+                  <Button type="submit" disabled={savingTerms}><Save className="mr-1.5 h-4 w-4" />{t("common.save")}</Button>
                 </form>
               </section>
 

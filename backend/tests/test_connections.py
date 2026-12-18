@@ -86,6 +86,7 @@ def setup(monkeypatch, user, users=None):
         users=Collection(users or [RETAILER]),
         store_distributor_connections=Collection(),
         connection_audit_logs=Collection(),
+        credit_terms=Collection(),
         custom_prices=Collection(),
         products=Collection(),
         categories=Collection(),

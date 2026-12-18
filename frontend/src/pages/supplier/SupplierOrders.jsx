@@ -3,6 +3,8 @@ import { useSearchParams } from "react-router-dom";
 import { api, formatApiError } from "@/lib/api";
 import ProductImage from "@/components/ProductImage";
 import { useI18n } from "@/context/I18nContext";
+import { useAuth } from "@/context/AuthContext";
+import { paymentRequestKey } from "@/lib/paymentRequestKey.mjs";
 import { StatusBadge } from "@/components/StatusBadge";
 import { PaymentBadge } from "@/pages/admin/AdminOrders";
 import AddressMapPicker from "@/components/AddressMapPicker";
@@ -359,6 +361,7 @@ export default function SupplierOrders() {
 
 function PaymentDialog({ order, onClose, onSaved }) {
   const { t } = useI18n();
+  const { user } = useAuth();
   const [mode, setMode] = useState("full");
   const [amount, setAmount] = useState("");
   const [method, setMethod] = useState("cash");
@@ -373,7 +376,12 @@ function PaymentDialog({ order, onClose, onSaved }) {
     if (!(value > 0) || value > balance) { toast.error(t("pay.invalidAmount")); return; }
     setBusy(true);
     try {
-      await api.post(`/supplier/orders/${order.id}/payments`, { amount: value, method });
+      const payload = { amount: value, method };
+      const request = await paymentRequestKey(sessionStorage, crypto, user.id, order.id, payload);
+      await api.post(`/supplier/orders/${order.id}/payments`, payload, {
+        headers: { "Idempotency-Key": request.key },
+      });
+      sessionStorage.removeItem(request.storageKey);
       toast.success(t("pay.recorded"));
       onSaved();
       onClose();

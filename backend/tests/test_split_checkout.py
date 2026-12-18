@@ -87,6 +87,156 @@ def test_checkout_records_full_order_amount_without_commission_payout(split_clie
     assert all("service_fee" not in o for o in data["orders"])
 
 
+def test_consignment_requires_stable_idempotency_key():
+    with pytest.raises(server.HTTPException) as error:
+        server._consignment_request_key(None, "store-1", "actor-1", None)
+    assert error.value.status_code == 400
+
+
+@pytest.mark.parametrize("price,expected", [("199.99", 409), ("200.00", 200), ("250.00", 200)])
+def test_minimum_order_uses_server_price_and_is_per_distributor(split_client, price, expected):
+    client, database, _state = split_client
+    asyncio.run(database.users.update_one({"id": "d1"}, {"$set": {
+        "minimum_order_enabled": True, "minimum_order_amount": "200.00",
+    }}))
+    asyncio.run(database.products.update_one({"id": "chips"}, {"$set": {"price_per_unit": float(price)}}))
+    payload = {**BODY, "items": [{**BODY["items"][0], "quantity": 1}, BODY["items"][1]]}
+    response = client.post("/api/orders", json=payload)
+    assert response.status_code == expected, response.text
+    if expected == 409:
+        detail = response.json()["detail"]
+        assert detail["code"] == "MINIMUM_ORDER_NOT_MET"
+        assert detail["distributor_id"] == "d1"
+        assert detail["missing"] == 0.01
+        assert asyncio.run(database.orders.count_documents({})) == 0
+    else:
+        assert len(response.json()["orders"]) == 2
+
+
+def test_minimum_order_disabled_or_unspecified_does_not_restrict_orders(split_client):
+    client, database, _state = split_client
+    asyncio.run(database.users.update_one({"id": "d1"}, {"$set": {
+        "minimum_order_enabled": False, "minimum_order_amount": "200.00",
+    }}))
+    asyncio.run(database.users.update_one({"id": "d2"}, {"$set": {
+        "minimum_order_enabled": True, "minimum_order_amount": None,
+    }}))
+    response = client.post("/api/orders", json=BODY)
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("minimum,expected", [("90.00", 200), ("90.01", 409)])
+def test_minimum_order_uses_discounted_partner_price(split_client, minimum, expected):
+    client, database, _state = split_client
+    asyncio.run(database.users.update_one({"id": "d1"}, {"$set": {
+        "minimum_order_enabled": True, "minimum_order_amount": minimum,
+    }}))
+    asyncio.run(database.products.update_one({"id": "chips"}, {"$set": {"price_per_unit": 100}}))
+    asyncio.run(database.store_distributor_connections.update_one(
+        {"store_id": "store-1", "distributor_id": "d1"}, {"$set": {"discount_percent": 10}},
+    ))
+    payload = {**BODY, "items": [{**BODY["items"][0], "quantity": 1}]}
+    response = client.post("/api/orders", json=payload)
+    assert response.status_code == expected, response.text
+    if expected == 200:
+        assert response.json()["orders"][0]["total"] == 90
+    else:
+        assert response.json()["detail"]["missing"] == 0.01
+        assert asyncio.run(database.orders.count_documents({})) == 0
+
+
+def test_minimum_order_settings_authorization_validation_and_history(split_client):
+    client, database, _state = split_client
+    response = client.put("/api/supplier/minimum-order", json={"enabled": True, "amount": "200.00"})
+    assert response.status_code == 403
+    server.app.dependency_overrides[server.get_current_user] = lambda: {
+        **supplier("d1", ""), "supplier_access_role": "branch_manager", "supplier_id": "d1",
+    }
+    response = client.put("/api/supplier/minimum-order", json={"enabled": True, "amount": "200.00"})
+    assert response.status_code == 403
+    server.app.dependency_overrides[server.get_current_user] = lambda: supplier("d1", "")
+    response = client.put("/api/supplier/minimum-order", json={"enabled": True, "amount": "200.001"})
+    assert response.status_code == 422
+    response = client.put("/api/supplier/minimum-order", json={"enabled": True, "amount": "200.00"})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"enabled": True, "amount": "200.00"}
+    saved = asyncio.run(database.users.find_one({"id": "d1"}))
+    assert saved["minimum_order_history"][0]["after"] == response.json()
+    assert "minimum_order_amount" not in asyncio.run(database.users.find_one({"id": "d2"}))
+    assert client.get("/api/supplier/minimum-order").json() == response.json()
+
+
+@pytest.mark.parametrize("gateway", ["tbc", "bog"])
+def test_bank_checkout_checks_minimum_before_starting_payment(split_client, monkeypatch, gateway):
+    client, database, _state = split_client
+    asyncio.run(database.users.update_one({"id": "d1"}, {"$set": {
+        "minimum_order_enabled": True, "minimum_order_amount": "20.01",
+    }}))
+    monkeypatch.setenv("APP_BASE_URL", "https://distro.example")
+    monkeypatch.setattr(server, "gateway_credentials", lambda *_args: {})
+    monkeypatch.setattr(server, "validate_tbc_configuration", lambda: None)
+    monkeypatch.setattr(server, "validate_bog_configuration", lambda: None)
+    response = client.post(f"/api/payments/{gateway}/checkout", json={**BODY, "payment_method": gateway})
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "MINIMUM_ORDER_NOT_MET"
+    assert asyncio.run(database.orders.count_documents({})) == 0
+
+
+@pytest.mark.parametrize("method", ["cash", "bank_transfer", "consignment", "tbc", "bog"])
+@pytest.mark.parametrize("price,expected", [(19.99, 409), (20.00, 200), (20.01, 200)])
+def test_minimum_order_applies_before_each_checkout_path(split_client, monkeypatch, method, price, expected):
+    client, database, state = split_client
+    asyncio.run(database.users.update_one({"id": "d1"}, {"$set": {
+        "minimum_order_enabled": True, "minimum_order_amount": "20.00",
+    }}))
+    asyncio.run(database.products.update_one({"id": "chips"}, {"$set": {"price_per_unit": price}}))
+    provider_calls = []
+    consignment_calls = []
+
+    async def tbc_payment(*args):
+        provider_calls.append(args)
+        return "provider-id", {"status": "Created", "links": [{"rel": "approval_url", "uri": "https://example.test/checkout"}]}
+
+    async def bog_payment(*args):
+        provider_calls.append(args)
+        return "provider-id", {"_links": {"redirect": {"href": "https://example.test/checkout"}}}
+
+    async def consignment_commit(_body, _user, _owner, orders, stock_lines, _key):
+        consignment_calls.append((orders, stock_lines))
+        return {"checkout_id": orders[0]["checkout_id"], "orders": orders, "paid": False, "charged": 0}, []
+
+    monkeypatch.setenv("APP_BASE_URL", "https://example.test")
+    monkeypatch.setattr(server, "gateway_credentials", lambda *_args: {})
+    monkeypatch.setattr(server, "validate_tbc_configuration", lambda: None)
+    monkeypatch.setattr(server, "validate_bog_configuration", lambda: None)
+    monkeypatch.setattr(server, "create_tbc_payment", tbc_payment)
+    monkeypatch.setattr(server, "create_bog_order", bog_payment)
+    monkeypatch.setattr(server, "bog_callback_url", lambda: "https://example.test/callback")
+    monkeypatch.setattr(server, "_next_payment_reference", lambda: asyncio.sleep(0, result="REF-INV-1234"))
+    monkeypatch.setattr(server, "_commit_consignment_checkout", consignment_commit)
+
+    payload = {**BODY, "items": [{**BODY["items"][0], "quantity": 1, "unit_price": 999}],
+               "payment_method": method}
+    route = f"/api/payments/{method}/checkout" if method in {"tbc", "bog"} else "/api/orders"
+    response = client.post(route, json=payload, headers={"Idempotency-Key": "minimum-boundary-test"})
+    assert response.status_code == expected, response.text
+    if expected == 409:
+        assert response.json()["detail"]["code"] == "MINIMUM_ORDER_NOT_MET"
+        assert not state["deducted"] and not provider_calls and not consignment_calls
+        assert asyncio.run(database.orders.count_documents({})) == 0
+        assert asyncio.run(database.bank_payments.count_documents({})) == 0
+    elif method in {"tbc", "bog"}:
+        assert len(provider_calls) == 1
+        assert asyncio.run(database.orders.count_documents({})) == 1
+        assert asyncio.run(database.bank_payments.count_documents({})) == 1
+    elif method == "consignment":
+        assert len(consignment_calls) == 1
+        assert consignment_calls[0][0][0]["total"] == price
+    else:
+        assert response.json()["orders"][0]["total"] == price
+        assert asyncio.run(database.orders.count_documents({})) == 1
+
+
 def test_delivered_orders_share_invoice_with_creation_time_rate_snapshots(split_client, monkeypatch):
     from contextlib import asynccontextmanager
     client, database, _state = split_client

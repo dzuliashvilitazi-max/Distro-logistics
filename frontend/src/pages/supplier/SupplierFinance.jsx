@@ -9,6 +9,8 @@ import { Banknote, Loader2, Save, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import FinanceExport from "@/components/FinanceExport";
 import { Skeleton } from "@/components/ui/skeleton";
+import { creditTermsForm, parseCreditTerms } from "@/lib/creditTerms.mjs";
+import { paymentRequestKey } from "@/lib/paymentRequestKey.mjs";
 
 const money = (value) => `₾${Number(value || 0).toFixed(2)}`;
 const paymentStatusStyle = {
@@ -41,10 +43,7 @@ export default function SupplierFinance() {
       if (dateTo) params.end_date = dateTo;
       const { data } = await api.get("/supplier/credit-accounts", { params });
       setAccounts(data);
-      setTerms(Object.fromEntries(data.map((account) => [account.retailer_id, {
-        credit_limit: String(account.credit_limit || 0),
-        payment_due_days: String(account.payment_due_days || 14),
-      }])));
+      setTerms(Object.fromEntries(data.map((account) => [account.retailer_id, creditTermsForm(account)])));
       setError("");
     } catch (requestError) {
       setError(formatApiError(requestError.response?.data?.detail));
@@ -64,12 +63,17 @@ export default function SupplierFinance() {
   };
 
   const saveTerms = async (account) => {
+    let payload;
+    try {
+      payload = parseCreditTerms(terms[account.retailer_id]);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      toast.error(t("finance.invalidCreditTerms"));
+      return;
+    }
     setSavingTerms(account.retailer_id);
     try {
-      await api.put(`/supplier/stores/${encodeURIComponent(account.retailer_id)}/credit`, {
-        credit_limit: Number(terms[account.retailer_id]?.credit_limit),
-        payment_due_days: Number(terms[account.retailer_id]?.payment_due_days),
-      });
+      await api.put(`/supplier/stores/${encodeURIComponent(account.retailer_id)}/credit`, payload);
       toast.success(t("finance.termsSaved"));
       await load();
     } catch (requestError) {
@@ -89,10 +93,15 @@ export default function SupplierFinance() {
     if (!paymentOrder) return;
     setSavingPayment(true);
     try {
-      await api.post(`/supplier/orders/${encodeURIComponent(paymentOrder.id)}/payments`, {
+      const payload = {
         ...paymentForm,
         amount: Number(paymentForm.amount),
+      };
+      const request = await paymentRequestKey(sessionStorage, crypto, user.id, paymentOrder.id, payload);
+      await api.post(`/supplier/orders/${encodeURIComponent(paymentOrder.id)}/payments`, payload, {
+        headers: { "Idempotency-Key": request.key },
       });
+      sessionStorage.removeItem(request.storageKey);
       toast.success(t("finance.paymentSaved"));
       setPaymentOrder(null);
       await load();
@@ -149,8 +158,8 @@ export default function SupplierFinance() {
               <h2 className="mt-1 text-lg font-semibold">{account.retailer_name}</h2>
               <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <Metric label={t("finance.outstanding")} value={money(account.outstanding_balance)} tone="text-rose-500" />
-                <Metric label={t("finance.creditLimit")} value={money(account.credit_limit)} />
-                <Metric label={t("finance.availableCredit")} value={money(account.available_credit)} tone="text-primary" />
+                <Metric label={t("finance.creditLimit")} value={account.credit_limit == null ? t("finance.unlimited") : money(account.credit_limit)} />
+                <Metric label={t("finance.availableCredit")} value={account.available_credit == null ? t("finance.unlimited") : money(account.available_credit)} tone="text-primary" />
                 <Metric label={t("finance.periodSales")} value={money(account.period_sales)} />
               </div>
             </div>
@@ -159,13 +168,11 @@ export default function SupplierFinance() {
               <div className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
                 <label className="space-y-1 text-xs text-muted-foreground">
                   <span>{t("finance.creditLimit")} (₾)</span>
-                  <Input type="number" min="0" step="0.01" value={terms[account.retailer_id]?.credit_limit ?? "0"} onChange={(event) => updateTermField(account.retailer_id, "credit_limit", event.target.value)} />
+                  <Input type="number" min="0" step="0.01" placeholder={t("finance.unlimited")} value={terms[account.retailer_id]?.credit_limit ?? ""} onChange={(event) => updateTermField(account.retailer_id, "credit_limit", event.target.value)} />
                 </label>
                 <label className="space-y-1 text-xs text-muted-foreground">
                   <span>{t("finance.paymentTerms")}</span>
-                  <select className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm text-foreground" value={terms[account.retailer_id]?.payment_due_days ?? "14"} onChange={(event) => updateTermField(account.retailer_id, "payment_due_days", event.target.value)}>
-                    {[7, 14, 30].map((days) => <option key={days} value={days}>{t("finance.termsDays").replace("{count}", String(days))}</option>)}
-                  </select>
+                  <Input type="number" min="1" max="365" step="1" placeholder={t("finance.noDeadline")} value={terms[account.retailer_id]?.payment_due_days ?? ""} onChange={(event) => updateTermField(account.retailer_id, "payment_due_days", event.target.value)} />
                 </label>
                 <Button size="sm" onClick={() => saveTerms(account)} disabled={savingTerms === account.retailer_id}>
                   {savingTerms === account.retailer_id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="mr-1.5 h-4 w-4" />}

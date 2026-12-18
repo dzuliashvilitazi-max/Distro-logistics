@@ -83,6 +83,11 @@ export function CartProvider({ children }) {
           order_blocked: fresh.order_blocked,
           order_block_reason: fresh.order_block_reason,
           order_blocked_debt_amount: fresh.order_blocked_debt_amount,
+          minimum_order_enabled: fresh.minimum_order_enabled,
+          minimum_order_amount: fresh.minimum_order_amount,
+          consignment_enabled: fresh.consignment_enabled,
+          consignment_credit_limit: fresh.consignment_credit_limit,
+          consignment_payment_due_days: fresh.consignment_payment_due_days,
         };
       });
     persist(next);

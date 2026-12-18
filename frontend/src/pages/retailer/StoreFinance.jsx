@@ -160,9 +160,12 @@ export default function StoreFinance() {
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               <Metric label={t("finance.outstanding")} value={money(account.outstanding_balance)} tone="text-rose-500" />
-              <Metric label={t("finance.creditLimit")} value={money(account.credit_limit)} />
-              <Metric label={t("finance.availableCredit")} value={money(account.available_credit)} tone="text-primary" />
+              <Metric label={t("finance.creditLimit")} value={account.credit_limit == null ? t("finance.unlimited") : money(account.credit_limit)} />
+              <Metric label={t("finance.availableCredit")} value={account.available_credit == null ? t("finance.unlimited") : money(account.available_credit)} tone="text-primary" />
             </div>
+            <p className="mt-3 text-xs text-muted-foreground">
+              {account.consignment_enabled ? t("finance.consignmentEnabled") : t("finance.consignmentDisabled")}
+            </p>
             {account.dueWarning !== null && account.outstanding_balance > 0 && account.dueWarning <= 3 && (
               <div className={`mt-4 rounded-lg border px-3 py-2 text-xs font-semibold ${account.dueWarning < 0 ? paymentStatusStyle.overdue : paymentStatusStyle.unpaid}`}>
                 {account.dueWarning < 0
@@ -170,7 +173,9 @@ export default function StoreFinance() {
                   : t("finance.dueInDays").replace("{count}", String(account.dueWarning))}
               </div>
             )}
-            <p className="mt-3 text-xs text-muted-foreground">{t("finance.termsDays").replace("{count}", String(account.payment_due_days))}</p>
+            <p className="mt-3 text-xs text-muted-foreground">
+              {account.payment_due_days == null ? t("finance.noDeadline") : t("finance.termsDays").replace("{count}", String(account.payment_due_days))}
+            </p>
           </article>
         ))}
         {accountSummary.length === 0 && (

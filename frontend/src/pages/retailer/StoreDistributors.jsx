@@ -222,6 +222,17 @@ export default function StoreDistributors() {
                 </p>}
                 {String(c.distributor?.description || "").trim() && <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">{String(c.distributor.description).trim()}</p>}
               </div>}
+              <div className="space-y-1 border-t border-border px-4 py-3 text-xs text-muted-foreground"
+                data-testid={`distributor-order-terms-${c.distributor_id}`}>
+                {c.distributor?.minimum_order_enabled && c.distributor.minimum_order_amount != null
+                  ? <p>{t("minimumOrder.title")}: ₾{Number(c.distributor.minimum_order_amount).toFixed(2)}</p>
+                  : <p>{t("minimumOrder.none")}</p>}
+                {c.credit_terms?.consignment_enabled
+                  ? <p>{t("payment.consignment")}: {t("finance.creditLimit")} {c.credit_terms.credit_limit == null
+                    ? t("finance.unlimited") : `₾${Number(c.credit_terms.credit_limit).toFixed(2)}`} · {t("finance.paymentTerms")} {c.credit_terms.payment_due_days == null
+                    ? t("finance.noDeadline") : t("finance.termsDays").replace("{count}", String(c.credit_terms.payment_due_days))}</p>
+                  : <p>{t("finance.consignmentDisabled")}</p>}
+              </div>
               <div className="border-t border-border p-2">
                 <Button size="sm" variant="ghost" className="w-full text-rose-500" onClick={() => setDisconnecting(c)} data-testid={`disconnect-${c.distributor_id}`}>🗑️ კავშირის გაუქმება</Button>
               </div>

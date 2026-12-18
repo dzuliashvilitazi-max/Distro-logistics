@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { useI18n } from "@/context/I18nContext";
@@ -19,6 +19,49 @@ import { CityMultiSelect } from "@/components/CityMultiSelect";
 import { canonCity } from "@/lib/cities";
 import { useStoreBranch } from "@/context/StoreBranchContext";
 import { toast } from "sonner";
+
+function MinimumOrderSettings() {
+  const { t } = useI18n();
+  const [settings, setSettings] = useState(null);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const load = async () => {
+    try {
+      const { data } = await api.get("/supplier/minimum-order");
+      setSettings({ enabled: data.enabled, amount: data.amount ?? "" });
+      setError("");
+    } catch (err) {
+      setError(formatApiError(err.response?.data?.detail));
+    }
+  };
+  useEffect(() => { void load(); }, []);
+
+  const save = async (event) => {
+    event.preventDefault();
+    setSaving(true);
+    try {
+      const { data } = await api.put("/supplier/minimum-order", {
+        enabled: settings.enabled, amount: settings.amount === "" ? null : settings.amount,
+      });
+      setSettings({ enabled: data.enabled, amount: data.amount ?? "" });
+      toast.success(t("minimumOrder.saved"));
+    } catch (err) {
+      toast.error(formatApiError(err.response?.data?.detail));
+    } finally { setSaving(false); }
+  };
+
+  return <section className="mt-4 rounded-xl border border-border bg-card p-6">
+    <h2 className="font-semibold">{t("minimumOrder.title")}</h2>
+    {error && <p className="mt-2 text-sm text-destructive" role="alert">{error} <Button type="button" variant="outline" size="sm" onClick={load}>{t("common.retry")}</Button></p>}
+    {settings && <form onSubmit={save} className="mt-3 space-y-3">
+      <label className="flex items-center gap-2 text-sm"><Checkbox checked={settings.enabled} onCheckedChange={(checked) => setSettings({ ...settings, enabled: checked === true })} /> {t("minimumOrder.enabled")}</label>
+      <div><Label htmlFor="minimum-order-amount">{t("minimumOrder.title")} (₾)</Label><Input id="minimum-order-amount" type="number" min="0" max="100000000" step="0.01" value={settings.amount} onChange={(event) => setSettings({ ...settings, amount: event.target.value })} /></div>
+      <p className="text-xs text-muted-foreground">{t("minimumOrder.empty")}</p>
+      <Button type="submit" disabled={saving}>{t("common.save")}</Button>
+    </form>}
+  </section>;
+}
 
 export default function Profile() {
   const { user, refreshUser, setUser } = useAuth();
@@ -153,6 +196,7 @@ export default function Profile() {
           <Button type="submit" disabled={saving} data-testid="save-profile-btn"><Save className="mr-1.5 h-4 w-4" /> {saving ? t("common.saving") : t("prof.saveChanges")}</Button>
         </form>
       </div>
+      {user.role === "supplier" && (user.supplier_access_role || "global_admin") === "global_admin" && <MinimumOrderSettings />}
       {user.role === "supplier" && (user.supplier_access_role || "global_admin") === "global_admin" && <ApiIntegrations />}
     </div>
   );

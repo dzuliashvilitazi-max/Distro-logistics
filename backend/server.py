@@ -37,7 +37,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import DeleteOne, UpdateOne
+from pymongo import DeleteOne, ReturnDocument, UpdateOne
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from pydantic import BaseModel, Field, EmailStr, ValidationError, field_validator, model_validator
 
@@ -567,8 +567,13 @@ def finance_order_view(order: dict, terms: Optional[dict], now: Optional[datetim
     total, balance = order_payment_totals(order)
     amount_paid = moneylib.as_json(moneylib.q(total) - moneylib.q(balance))
     delivered_at = order_delivery_date(order)
-    due_days = int(terms.get("payment_due_days", 14)) if terms else 14
-    due_at = delivered_at + timedelta(days=due_days) if delivered_at else None
+    configured_due_days = terms.get("payment_due_days", 14) if terms else 14
+    due_days = order.get("payment_due_days", configured_due_days)
+    if due_days is not None:
+        if isinstance(due_days, bool):
+            raise ValueError("Stored payment deadline must be an integer or None.")
+        due_days = int(due_days)
+    due_at = delivered_at + timedelta(days=due_days) if delivered_at and due_days is not None else None
     now = now or datetime.now(timezone.utc)
     if balance <= 0:
         payment_status = "paid"
@@ -590,6 +595,34 @@ def finance_order_view(order: dict, terms: Optional[dict], now: Optional[datetim
         "payment_entries": order.get("payment_entries", []),
     })
     return view
+
+
+async def _consignment_outstanding_by_account(
+    supplier_id: Optional[str] = None, retailer_id: Optional[str] = None, session=None,
+) -> dict:
+    query = {
+        "external_order": {"$ne": True},
+        "payment_method": "consignment", "status": {"$nin": ["Cancelled", "Rejected"]},
+    }
+    if supplier_id is not None:
+        query["supplier_id"] = supplier_id
+    if retailer_id is not None:
+        query["retailer_id"] = retailer_id
+    projection = {
+        "_id": 0, "supplier_id": 1, "retailer_id": 1, "total": 1, "amount_paid": 1,
+        "payment_status": 1, "paid_at_checkout": 1, "external_order": 1,
+    }
+    kwargs = {"session": session} if session is not None else {}
+    outstanding = {}
+    async for order in db.orders.find(query, projection, **kwargs):
+        account = (order.get("supplier_id"), order.get("retailer_id"))
+        outstanding[account] = outstanding.get(account, moneylib.ZERO) + moneylib.q(order_payment_totals(order)[1])
+    return outstanding
+
+
+async def _consignment_outstanding_for_store(supplier_id: str, retailer_id: str, session=None) -> Decimal:
+    balances = await _consignment_outstanding_by_account(supplier_id, retailer_id, session=session)
+    return balances.get((supplier_id, retailer_id), moneylib.ZERO)
 
 
 async def resolve_store_branch(user: dict, branch_id: Optional[str]) -> str:
@@ -902,6 +935,12 @@ class CartPriceRefreshIn(BaseModel):
             raise ValueError("Product IDs must be non-empty and unique.")
         return normalized
 
+
+class MinimumOrderSettingsIn(BaseModel):
+    enabled: bool
+    amount: Optional[Decimal] = Field(default=None, ge=0, le=100000000, decimal_places=2)
+
+
 class OrderInvoiceShareIn(BaseModel):
     email: Optional[EmailStr] = None
 
@@ -1151,8 +1190,14 @@ class DriverLocationIn(BaseModel):
     accuracy_meters: Optional[float] = Field(default=None, ge=0, le=2000)
 
 class StoreCreditTermsIn(BaseModel):
-    credit_limit: float = Field(ge=0, le=100000000)
-    payment_due_days: int = Field(ge=1, le=365)
+    consignment_enabled: Optional[bool] = None
+    credit_limit: Optional[Decimal] = Field(default=None, ge=0, le=100000000, decimal_places=2)
+    payment_due_days: Optional[int] = Field(default=None, ge=1, le=365, strict=True)
+
+    @field_validator("credit_limit", "payment_due_days", mode="before")
+    @classmethod
+    def blank_credit_terms_are_unlimited(cls, value):
+        return None if value is None or (isinstance(value, str) and not value.strip()) else value
 
 class StoreOrderBlockIn(BaseModel):
     reason_code: str = Field(min_length=1, max_length=24)
@@ -2634,13 +2679,16 @@ async def _warehouse_for_supplier_location(
     )
 
 
-async def reserve_product_stock(supplier_id: str, product_id: str, warehouse_id: Optional[str], quantity: int) -> bool:
+async def reserve_product_stock(
+    supplier_id: str, product_id: str, warehouse_id: Optional[str], quantity: int, session=None,
+) -> bool:
     inventory = getattr(db, "warehouse_inventory", None)
     if inventory is not None and warehouse_id:
         result = await inventory.update_one(
             {"supplier_id": supplier_id, "product_id": product_id, "warehouse_id": warehouse_id,
              "stock": {"$gte": quantity}},
             {"$inc": {"stock": -quantity}, "$set": {"updated_at": now_iso()}},
+            **({"session": session} if session is not None else {}),
         )
         if result.modified_count:
             return True
@@ -2648,6 +2696,7 @@ async def reserve_product_stock(supplier_id: str, product_id: str, warehouse_id:
     result = await db.products.update_one(
         {"id": product_id, "supplier_id": supplier_id, "stock": {"$gte": quantity}},
         {"$inc": {"stock": -quantity}},
+        **({"session": session} if session is not None else {}),
     )
     return bool(result.modified_count)
 
@@ -2686,6 +2735,7 @@ SALE_SOURCES = ("app", "external")
 async def deduct_inventory(
     lines: list, sale_source: str = "app", reference: str = "",
     out_of_stock_detail: str = "Insufficient stock. Refresh availability and try again.",
+    session=None,
 ) -> list:
     """Central stock deduction shared by app checkouts and external sales sync.
 
@@ -2698,9 +2748,11 @@ async def deduct_inventory(
     for line in lines:
         ok = await reserve_product_stock(
             line["supplier_id"], line["product_id"], line.get("warehouse_id"), line["quantity"],
+            **({"session": session} if session is not None else {}),
         )
         if not ok:
-            await restore_inventory(deducted)
+            if session is None:
+                await restore_inventory(deducted)
             raise HTTPException(409, out_of_stock_detail)
         deducted.append({
             "supplier_id": line["supplier_id"], "product_id": line["product_id"],
@@ -2712,7 +2764,7 @@ async def deduct_inventory(
             "id": str(uuid.uuid4()), "type": "sale", "sale_source": sale_source, "reference": reference,
             "supplier_id": d["supplier_id"], "product_id": d["product_id"],
             "warehouse_id": d["warehouse_id"], "quantity": -d["quantity"], "created_at": now_iso(),
-        } for d in deducted])
+        } for d in deducted], **({"session": session} if session is not None else {}))
     return deducted
 
 
@@ -3181,6 +3233,38 @@ async def require_approved_distributor_connections(store_id: str, distributor_id
         })
 
 
+async def require_minimum_order_amounts(items) -> None:
+    totals = {}
+    for supplier_id, unit_price, quantity in items:
+        totals[supplier_id] = totals.get(supplier_id, moneylib.ZERO) + moneylib.q(
+            moneylib.dec(unit_price) * quantity
+        )
+    suppliers = await db.users.find(
+        {"id": {"$in": list(totals)}, "role": "supplier"},
+        {"_id": 0, "id": 1, "business_name": 1, "minimum_order_enabled": 1, "minimum_order_amount": 1},
+    ).to_list(len(totals) or 1)
+    for supplier in suppliers:
+        amount = supplier.get("minimum_order_amount")
+        if not supplier.get("minimum_order_enabled") or amount is None:
+            continue
+        try:
+            minimum = moneylib.q(amount)
+        except moneylib.MoneyError as error:
+            logger.error("Invalid minimum order amount configured for distributor %s", supplier["id"])
+            raise HTTPException(503, "A distributor's minimum-order settings are invalid.") from error
+        total = totals[supplier["id"]]
+        if total < minimum:
+            raise HTTPException(409, {
+                "code": "MINIMUM_ORDER_NOT_MET",
+                "message": f"ამ დისტრიბუტორთან შეკვეთის მინიმალური თანხაა {minimum:.2f} ₾. "
+                           f"შეკვეთის გასაფორმებლად კალათაში დაამატეთ კიდევ {minimum - total:.2f} ₾-ის პროდუქცია.",
+                "distributor_id": supplier["id"],
+                "minimum": moneylib.as_json(minimum),
+                "subtotal": moneylib.as_json(total),
+                "missing": moneylib.as_json(minimum - total),
+            })
+
+
 @api.post("/cart/prices")
 async def refresh_cart_product_prices(
     body: CartPriceRefreshIn,
@@ -3196,6 +3280,21 @@ async def refresh_cart_product_prices(
     routing_address = await _store_routing_address(user, body.branch_id, user.get("address") or "")
     products = await _apply_regional_product_stock(products, city, fallback_address=routing_address or " ", include_missing=True)
     priced_products = await _apply_partner_pricing(products, store_id)
+    supplier_ids = list({p["supplier_id"] for p in priced_products if p.get("supplier_id")})
+    suppliers = await db.users.find(
+        {"id": {"$in": supplier_ids}, "role": "supplier"},
+        {"_id": 0, "id": 1, "minimum_order_enabled": 1, "minimum_order_amount": 1},
+    ).to_list(len(supplier_ids) or 1)
+    minimums = {supplier["id"]: supplier for supplier in suppliers}
+    terms_docs = await db.credit_terms.find(
+        {"supplier_id": {"$in": supplier_ids}, "retailer_id": store_id}, {"_id": 0},
+    ).to_list(len(supplier_ids) + 1) if supplier_ids else []
+    terms_by_supplier = {}
+    for terms in terms_docs:
+        supplier_id = terms["supplier_id"]
+        if supplier_id in terms_by_supplier:
+            raise HTTPException(409, "Consignment terms are inconsistent; contact the distributor.")
+        terms_by_supplier[supplier_id] = terms
     return [{
         "id": product["id"],
         "supplier_id": product.get("supplier_id"),
@@ -3215,6 +3314,15 @@ async def refresh_cart_product_prices(
         "order_blocked": product.get("order_blocked", False),
         "order_block_reason": product.get("order_block_reason", ""),
         "order_blocked_debt_amount": product.get("order_blocked_debt_amount", 0),
+        "minimum_order_enabled": minimums.get(product.get("supplier_id"), {}).get("minimum_order_enabled", False),
+        "minimum_order_amount": minimums.get(product.get("supplier_id"), {}).get("minimum_order_amount"),
+        "consignment_enabled": terms_by_supplier.get(product.get("supplier_id"), {}).get(
+            "consignment_enabled", bool(terms_by_supplier.get(product.get("supplier_id"))),
+        ),
+        "consignment_credit_limit": terms_by_supplier.get(product.get("supplier_id"), {}).get("credit_limit", 0),
+        "consignment_payment_due_days": terms_by_supplier.get(product.get("supplier_id"), {}).get(
+            "payment_due_days", 14,
+        ),
     } for product in priced_products]
 
 
@@ -4122,9 +4230,18 @@ async def list_my_connections(user: dict = Depends(require_role("retailer"))):
         d["id"]: d for d in await db.users.find(
             {"id": {"$in": distributor_ids}},
             {"_id": 0, "id": 1, "name": 1, "business_name": 1, "city": 1, "logo_url": 1,
-             "business_sectors": 1, "servedSectors": 1, "description": 1},
+             "business_sectors": 1, "servedSectors": 1, "description": 1,
+             "minimum_order_enabled": 1, "minimum_order_amount": 1},
         ).to_list(2000)
     }
+    terms_docs = await db.credit_terms.find(
+        {"retailer_id": store_id, "supplier_id": {"$in": distributor_ids}}, {"_id": 0},
+    ).to_list(2000) if distributor_ids else []
+    terms_by_supplier = {}
+    for terms in terms_docs:
+        if terms["supplier_id"] in terms_by_supplier:
+            raise HTTPException(409, "Consignment terms are inconsistent; contact support.")
+        terms_by_supplier[terms["supplier_id"]] = terms
     catalog = {distributor_id: {"product_count": 0, "categories": set()} for distributor_id in distributor_ids}
     products_collection = getattr(db, "products", None)
     if distributor_ids and products_collection is not None:
@@ -4151,7 +4268,17 @@ async def list_my_connections(user: dict = Depends(require_role("retailer"))):
         distributor_catalog["categories"].update(declared_categories.get(distributor_id, set()))
         distributor["categories"] = sorted(distributor_catalog["categories"], key=str.casefold)
         distributor["product_count"] = distributor_catalog["product_count"]
-    return [{**c, "distributor": distributors.get(c["distributor_id"], {})} for c in connections]
+    return [{
+        **connection,
+        "distributor": distributors.get(connection["distributor_id"], {}),
+        "credit_terms": {
+            "consignment_enabled": terms_by_supplier[connection["distributor_id"]].get(
+                "consignment_enabled", True,
+            ),
+            "credit_limit": terms_by_supplier[connection["distributor_id"]].get("credit_limit", 0),
+            "payment_due_days": terms_by_supplier[connection["distributor_id"]].get("payment_due_days", 14),
+        } if connection["distributor_id"] in terms_by_supplier else None,
+    } for connection in connections]
 
 
 @api.get("/supplier/stores/{store_id}/pricing")
@@ -4516,14 +4643,178 @@ def schedule_whatsapp_alert(order: dict, store_user: dict, supplier: Optional[di
         logging.getLogger(__name__).exception("Could not schedule WhatsApp alert for order %s", order.get("id"))
 
 
+def _checkout_order_document(
+    body, user, owner_id, sid, supplier, items, warehouse_id, branch_id, delivery_address,
+    route_coordinates, checkout_id, commission,
+):
+    total = moneylib.as_json(moneylib.total_sum(moneylib.dec(i.unit_price) * i.quantity for i in items))
+    fee = compute_fee(total, commission)
+    oid = str(uuid.uuid4())
+    order = {
+        "id": oid, "order_no": "ORD-" + oid[:8].upper(), "source": "app", "checkout_id": checkout_id,
+        "retailer_id": owner_id, "retailer_name": user["business_name"],
+        "retailer_tax_id": user.get("identification_number", ""),
+        "retailer_establishment": user.get("establishment_type", ""),
+        "supplier_id": sid, "supplier_name": supplier["business_name"],
+        "supplier_tax_id": supplier.get("identification_number", ""),
+        "bank_account_snapshot": bank_account_snapshot(supplier),
+        "items": [i.model_dump() for i in items], "total": total,
+        "service_fee": fee, "fee_payer": commission["fee_payer"],
+        "fee_type": commission["fee_type"], "fee_value": commission["fee_value"],
+        "commission_rate": commission["fee_value"], "commission_gross_amount": fee,
+        "fee_source": commission["fee_source"],
+        "status": "Pending", "delivery_address": delivery_address,
+        "route_coordinates": route_coordinates, "route_address": delivery_address,
+        "commission_status": "Active", "branch_id": branch_id, "warehouse_id": warehouse_id,
+        "notes": body.notes or "", "delivery_window": body.delivery_window or "",
+        "payment_method": body.payment_method or "cash", "payment_reference": "",
+        "payment_state": "unpaid", "amount_paid": 0,
+        "paymentStatus": "UNPAID", "paidAmount": 0.0, "totalAmount": total, "balance": total,
+        "payment_entries": [],
+        "timeline": [{"status": "Pending", "at": now_iso()}],
+        "created_at": now_iso(), "updated_at": now_iso(),
+    }
+    return order
+
+
+def _consignment_request_key(body, owner_id, actor_id, key):
+    if not key or not re.fullmatch(r"[A-Za-z0-9_\-:.]{8,128}", key):
+        raise HTTPException(400, "კონსიგნაციით შეკვეთისთვის აუცილებელია სწორი Idempotency-Key.")
+    fingerprint = hashlib.sha256(
+        json.dumps(body.model_dump(mode="json"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return f"{owner_id}:{actor_id}:{key}", fingerprint
+
+
+def _consignment_replay(record, fingerprint):
+    if record["fingerprint"] != fingerprint:
+        raise HTTPException(422, "ეს შეკვეთის გასაღები სხვა მოთხოვნისთვის უკვე გამოყენებულია.")
+    return record["response"]
+
+
+async def _commit_consignment_checkout(body, user, owner_id, orders, stock_lines, key):
+    record_id, fingerprint = _consignment_request_key(body, owner_id, user["id"], key)
+    lock_ids = {
+        order["supplier_id"]: hashlib.sha256(
+            json.dumps([owner_id, order["supplier_id"]], ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        for order in orders
+    }
+
+    async def commit(session):
+        record = await db.consignment_checkouts.find_one({"_id": record_id}, session=session)
+        if record:
+            return _consignment_replay(record, fingerprint), []
+        await db.consignment_checkouts.insert_one(
+            {"_id": record_id, "fingerprint": fingerprint, "created_at": now_iso()}, session=session,
+        )
+        for order in sorted(orders, key=lambda value: value["supplier_id"]):
+            sid = order["supplier_id"]
+            lock = await db.consignment_locks.update_one(
+                {"_id": lock_ids[sid]}, {"$inc": {"version": 1}}, session=session,
+            )
+            if lock.matched_count != 1:
+                raise HTTPException(503, "საკრედიტო პირობების შემოწმება ვერ მოხერხდა; სცადეთ ხელახლა.")
+            connections = await db.store_distributor_connections.find(
+                {"store_id": owner_id, "distributor_id": sid}, {"_id": 1}, session=session,
+            ).to_list(2)
+            if len(connections) != 1:
+                raise HTTPException(409, "კავშირის ჩანაწერები არაერთგვაროვანია; მიმართეთ ადმინისტრატორს.")
+            connection = await db.store_distributor_connections.find_one_and_update(
+                {"_id": connections[0]["_id"], "status": "APPROVED",
+                 "order_blocked": {"$ne": True}},
+                {"$inc": {"consignment_checkout_version": 1}},
+                return_document=ReturnDocument.AFTER, session=session,
+            )
+            if not connection:
+                raise HTTPException(403, "დისტრიბუტორთან კავშირი არ არის აქტიური ან შეკვეთა დაბლოკილია.")
+            term_documents = await db.credit_terms.find(
+                {"supplier_id": sid, "retailer_id": owner_id}, {"_id": 1}, session=session,
+            ).to_list(2)
+            if len(term_documents) > 1:
+                raise HTTPException(409, "საკრედიტო პირობების ჩანაწერები არაერთგვაროვანია; მიმართეთ ადმინისტრატორს.")
+            if not term_documents:
+                raise HTTPException(409, "კონსიგნაციის პირობები დისტრიბუტორს ჯერ არ განუსაზღვრავს.")
+            terms = await db.credit_terms.find_one_and_update(
+                {"_id": term_documents[0]["_id"]},
+                {"$inc": {"consignment_checkout_version": 1}},
+                return_document=ReturnDocument.AFTER, session=session,
+            )
+            if not terms:
+                raise HTTPException(409, "კონსიგნაციის პირობები დისტრიბუტორს ჯერ არ განუსაზღვრავს.")
+            if terms.get("consignment_enabled", True) is not True:
+                raise HTTPException(409, "დისტრიბუტორს ამ მაღაზიისთვის კონსიგნაცია გამორთული აქვს.")
+            outstanding = await _consignment_outstanding_for_store(sid, owner_id, session=session)
+            raw_limit = terms.get("credit_limit", 0)
+            limit = None if raw_limit is None else moneylib.q(raw_limit)
+            if limit is not None and outstanding + moneylib.q(order["total"]) > limit:
+                raise HTTPException(409, "შეკვეთა აღემატება კონსიგნაციის ხელმისაწვდომ ლიმიტს.")
+            for order in orders:
+                if order["supplier_id"] == sid:
+                    order["payment_due_days"] = terms.get("payment_due_days", 14)
+        await deduct_inventory(
+            stock_lines, sale_source="app", reference=orders[0]["checkout_id"],
+            out_of_stock_detail="მარაგი შეიცვალა. განაახლეთ კალათა და სცადეთ ხელახლა.",
+            session=session,
+        )
+        notifications = []
+        for order in orders:
+            await db.orders.insert_one(dict(order), session=session)
+            notification = await notify(
+                order["supplier_id"],
+                f"მოგივიდა ახალი შეკვეთა! №{order['order_no']} — {user['business_name']}, ჯამი: ₾{order['total']:.2f}.",
+                "order", order_id=order["id"], session=session, schedule_push=False,
+            )
+            if notification:
+                notifications.append(notification)
+        response = {
+            "checkout_id": orders[0]["checkout_id"],
+            "orders": [hide_commission_from_store(clean(dict(order))) for order in orders],
+            "paid": False, "charged": 0,
+        }
+        await db.consignment_checkouts.update_one(
+            {"_id": record_id}, {"$set": {"response": response}}, session=session,
+        )
+        return response, notifications
+
+    try:
+        for lock_id in sorted(lock_ids.values()):
+            try:
+                await db.consignment_locks.update_one(
+                    {"_id": lock_id}, {"$setOnInsert": {"version": 0}}, upsert=True,
+                )
+            except DuplicateKeyError:
+                if not await db.consignment_locks.find_one({"_id": lock_id}, {"_id": 1}):
+                    raise
+        async with await client.start_session() as session:
+            return await session.with_transaction(commit)
+    except DuplicateKeyError:
+        record = await db.consignment_checkouts.find_one({"_id": record_id})
+        if record and "response" in record:
+            return _consignment_replay(record, fingerprint), []
+        logger.exception("Consignment checkout encountered an unexpected duplicate key")
+        raise HTTPException(503, "შეკვეთის მდგომარეობა ვერ დადასტურდა. სცადეთ ხელახლა იმავე გასაღებით.")
+    except PyMongoError as error:
+        logger.exception("Consignment checkout transaction failed")
+        raise HTTPException(503, "შეკვეთის მდგომარეობა ვერ დადასტურდა. სცადეთ ხელახლა იმავე გასაღებით.") from error
+
+
 @api.post("/orders")
-async def create_order(body: OrderIn, user: dict = Depends(require_store_permission("canManageOrders"))):
+async def create_order(
+    body: OrderIn, user: dict = Depends(require_store_permission("canManageOrders")),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+):
     if body.payment_method in {"tbc", "bog"}:
         raise HTTPException(400, "Use the selected bank checkout endpoint for bank card payments.")
     if body.payment_method in {"online", "card"}:
         raise HTTPException(400, "Use the hosted TBC or BOG checkout endpoint for card payments.")
     supplier_ids = {i.supplier_id for i in body.items}
     owner_id = store_owner_id(user)
+    if body.payment_method == "consignment":
+        record_id, fingerprint = _consignment_request_key(body, owner_id, user["id"], idempotency_key)
+        previous = await db.consignment_checkouts.find_one({"_id": record_id})
+        if previous:
+            return _consignment_replay(previous, fingerprint)
     await require_approved_distributor_connections(owner_id, supplier_ids)
     requested_product_ids = list({item.product_id for item in body.items})
     product_docs = await db.products.find(
@@ -4563,39 +4854,9 @@ async def create_order(body: OrderIn, user: dict = Depends(require_store_permiss
         moneylib.dec(i.unit_price) * i.quantity for i in canonical_items
     )
     grand_total = moneylib.as_json(grand_total_decimal)
-    if body.payment_method == "consignment":
-        for sid in supplier_ids:
-            terms = await db.credit_terms.find_one({"supplier_id": sid, "retailer_id": owner_id}, {"_id": 0})
-            if not terms:
-                raise HTTPException(
-                    409,
-                    "Ask the distributor to configure your store's credit limit and payment terms before placing a credit order.",
-                )
-            existing = await db.orders.find(
-                {"supplier_id": sid, "retailer_id": owner_id, "external_order": {"$ne": True},
-                 "payment_method": "consignment", "status": {"$ne": "Cancelled"}},
-                {"_id": 0, "total": 1, "amount_paid": 1, "payment_status": 1,
-                 "paid_at_checkout": 1, "external_order": 1, "id": 1},
-            ).to_list(2000)
-            outstanding = moneylib.ZERO
-            for existing_order in existing:
-                if "amount_paid" not in existing_order:
-                    paid = existing_order.get("payment_status") == "Succeeded" or existing_order.get("paid_at_checkout")
-                    balance = moneylib.ZERO if paid else moneylib.q(existing_order.get("total", 0) or 0)
-                else:
-                    _, raw_balance = order_payment_totals(existing_order)
-                    balance = moneylib.q(raw_balance)
-                outstanding += balance
-            requested = moneylib.total_sum(
-                moneylib.dec(item.unit_price) * item.quantity
-                for item in canonical_items if item.supplier_id == sid
-            )
-            limit = moneylib.q(terms.get("credit_limit", 0) or 0)
-            if outstanding + requested > limit:
-                raise HTTPException(
-                    409,
-                    f"Order exceeds the available credit limit for {terms.get('retailer_name', 'this store')}.",
-                )
+    await require_minimum_order_amounts(
+        (i.supplier_id, i.unit_price, i.quantity) for i in canonical_items
+    )
     bank_transfer = body.payment_method == "bank_transfer"
     if bank_transfer:
         await require_suppliers_with_iban(supplier_ids)
@@ -4616,10 +4877,35 @@ async def create_order(body: OrderIn, user: dict = Depends(require_store_permiss
         if (store_city and getattr(db, "supplier_warehouses", None) is not None
                 and not warehouse_by_supplier[sid]):
             raise HTTPException(409, "This distributor has no active warehouse serving your store's city.")
+    stock_lines = [
+        {"supplier_id": i.supplier_id, "product_id": i.product_id,
+         "warehouse_id": warehouse_by_supplier[i.supplier_id], "quantity": i.quantity}
+        for i in canonical_items
+    ]
+    if body.payment_method == "consignment":
+        if not canonical_items:
+            raise HTTPException(400, "კალათა ცარიელია.")
+        store_doc = await db.users.find_one({"id": owner_id}, {"_id": 0}) or user
+        consignment_orders = [
+            _checkout_order_document(
+                body, user, owner_id, sid, suppliers_by_id[sid],
+                [item for item in canonical_items if item.supplier_id == sid],
+                warehouse_by_supplier[sid], branch_id, delivery_address, route_coordinates,
+                checkout_id, resolve_commission(settings, store_doc, suppliers_by_id[sid]),
+            )
+            for sid in sorted(supplier_ids)
+        ]
+        response, notifications = await _commit_consignment_checkout(
+            body, user, owner_id, consignment_orders, stock_lines, idempotency_key,
+        )
+        for notification in notifications:
+            web_push.schedule(db, notification)
+        if notifications:
+            for order in consignment_orders:
+                schedule_whatsapp_alert(order, user, suppliers_by_id[order["supplier_id"]])
+        return response
     reserved = await deduct_inventory(
-        [{"supplier_id": i.supplier_id, "product_id": i.product_id,
-          "warehouse_id": warehouse_by_supplier[i.supplier_id], "quantity": i.quantity}
-         for i in canonical_items],
+        stock_lines,
         sale_source="app", reference=checkout_id,
         out_of_stock_detail="Regional warehouse stock changed. Refresh availability and try again.",
     )
@@ -5029,6 +5315,10 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
         }
         for product in priced_products
     }
+    await require_minimum_order_amounts(
+        (item.supplier_id, products[item.product_id]["checkout_unit_price"], item.quantity)
+        for item in body.items
+    )
     await require_suppliers_with_iban(supplier_ids)
     frozen = await db.users.find(
         {"id": {"$in": list(supplier_ids)}, "billing_frozen": True}, {"_id": 0, "business_name": 1}
@@ -6348,16 +6638,31 @@ async def store_finance(
         if not branch:
             raise HTTPException(404, "Branch not found.")
         query["branch_id"] = branch_id
-    account_orders = await db.orders.find(query, {"_id": 0}).sort("created_at", -1).to_list(2000)
+    account_orders = await db.orders.find(query, {"_id": 0}).sort("created_at", -1).to_list(None)
     history_query = {**query, **_analytics_date_query("created_at", selected_range)}
     orders = account_orders if not selected_range else await db.orders.find(
         history_query, {"_id": 0},
-    ).sort("created_at", -1).to_list(2000)
-    supplier_ids = list({order["supplier_id"] for order in account_orders if order.get("supplier_id")})
+    ).sort("created_at", -1).to_list(None)
+    credit_balances = await _consignment_outstanding_by_account(supplier_id=supplier_id, retailer_id=owner_id)
+    supplier_ids = {order["supplier_id"] for order in account_orders if order.get("supplier_id")}
+    connections = getattr(db, "store_distributor_connections", None)
+    if connections is not None:
+        approved_connections = await connections.find(
+            {"store_id": owner_id, "status": "APPROVED"}, {"_id": 0, "distributor_id": 1},
+        ).to_list(None)
+        supplier_ids.update(
+            connection["distributor_id"] for connection in approved_connections
+            if connection.get("distributor_id")
+        )
+    supplier_ids = sorted(supplier_ids)
     terms_docs = await db.credit_terms.find(
         {"retailer_id": owner_id, "supplier_id": {"$in": supplier_ids}}, {"_id": 0},
-    ).to_list(1000) if supplier_ids else []
-    terms_by_supplier = {terms["supplier_id"]: terms for terms in terms_docs}
+    ).to_list(None) if supplier_ids else []
+    terms_by_supplier = {}
+    for terms in terms_docs:
+        if terms["supplier_id"] in terms_by_supplier:
+            raise HTTPException(409, "Consignment terms are inconsistent; contact the distributor.")
+        terms_by_supplier[terms["supplier_id"]] = terms
     finance_orders = []
     for order in orders:
         view = finance_order_view(order, terms_by_supplier.get(order.get("supplier_id")))
@@ -6380,8 +6685,10 @@ async def store_finance(
             and order.get("status") != "Cancelled"
         ]
         outstanding = moneylib.total_sum(order_payment_totals(order)[1] for order in delivered)
-        limit = moneylib.q(terms.get("credit_limit", 0) or 0)
-        due_days = int(terms.get("payment_due_days", 14))
+        credit_used = credit_balances.get((sid, owner_id), moneylib.ZERO)
+        raw_limit = terms.get("credit_limit", 0) if terms else 0
+        limit = None if raw_limit is None else moneylib.q(raw_limit)
+        due_days = terms.get("payment_due_days", 14) if terms else 14
         due_dates = [
             finance_order_view(order, terms).get("payment_due_date")
             for order in delivered if order_payment_totals(order)[1] > 0
@@ -6392,9 +6699,12 @@ async def store_finance(
             "supplier_name": supplier_names.get(sid) or next(
                 (order.get("supplier_name", "") for order in orders if order.get("supplier_id") == sid), ""
             ),
+            "consignment_enabled": terms.get("consignment_enabled", True) if terms else False,
             "credit_limit": moneylib.as_json(limit),
             "outstanding_balance": moneylib.as_json(outstanding),
-            "available_credit": moneylib.as_json(max(moneylib.ZERO, limit - outstanding)),
+            "available_credit": moneylib.as_json(
+                max(moneylib.ZERO, limit - credit_used) if limit is not None else None
+            ),
             "payment_due_days": due_days,
             "next_due_date": due_dates[0] if due_dates else None,
         })
@@ -6442,11 +6752,12 @@ async def supplier_credit_accounts(
     all_orders = await db.orders.find(
         order_query,
         {"_id": 0},
-    ).sort("created_at", -1).to_list(5000)
+    ).sort("created_at", -1).to_list(None)
     history_query = {**order_query, **_analytics_date_query("created_at", selected_range)}
     orders = all_orders if not selected_range else await db.orders.find(
         history_query, {"_id": 0},
-    ).sort("created_at", -1).to_list(5000)
+    ).sort("created_at", -1).to_list(None)
+    credit_balances = await _consignment_outstanding_by_account(supplier_id=owner_id)
     retailer_ids = list({order["retailer_id"] for order in all_orders if order.get("retailer_id")})
     retailers = await db.users.find(
         {"id": {"$in": retailer_ids}, "role": "retailer"},
@@ -6455,8 +6766,12 @@ async def supplier_credit_accounts(
     retailer_names = {retailer["id"]: retailer.get("business_name", "") for retailer in retailers}
     terms_docs = await db.credit_terms.find(
         {"supplier_id": owner_id, "retailer_id": {"$in": retailer_ids}}, {"_id": 0},
-    ).to_list(1000) if retailer_ids else []
-    terms_by_retailer = {terms["retailer_id"]: terms for terms in terms_docs}
+    ).to_list(None) if retailer_ids else []
+    terms_by_retailer = {}
+    for terms in terms_docs:
+        if terms["retailer_id"] in terms_by_retailer:
+            raise HTTPException(409, "Consignment terms are inconsistent; contact support.")
+        terms_by_retailer[terms["retailer_id"]] = terms
     accounts = []
     for retailer_id in retailer_ids:
         lifetime_orders = [order for order in all_orders if order.get("retailer_id") == retailer_id]
@@ -6464,7 +6779,9 @@ async def supplier_credit_accounts(
         delivered_orders = [order for order in lifetime_orders if order.get("status") == "Delivered"]
         terms = terms_by_retailer.get(retailer_id, {})
         outstanding = moneylib.total_sum(order_payment_totals(order)[1] for order in delivered_orders)
-        limit = moneylib.q(terms.get("credit_limit", 0) or 0)
+        credit_used = credit_balances.get((owner_id, retailer_id), moneylib.ZERO)
+        raw_limit = terms.get("credit_limit", 0) if terms else 0
+        limit = None if raw_limit is None else moneylib.q(raw_limit)
         due_calendar = []
         for order in delivered_orders:
             view = finance_order_view(order, terms)
@@ -6482,10 +6799,13 @@ async def supplier_credit_accounts(
             "retailer_name": retailer_names.get(retailer_id) or next(
                 (order.get("retailer_name", "") for order in lifetime_orders), ""
             ),
+            "consignment_enabled": terms.get("consignment_enabled", True) if terms else False,
             "credit_limit": moneylib.as_json(limit),
             "outstanding_balance": moneylib.as_json(outstanding),
-            "available_credit": moneylib.as_json(max(moneylib.ZERO, limit - outstanding)),
-            "payment_due_days": int(terms.get("payment_due_days", 14)),
+            "available_credit": moneylib.as_json(
+                max(moneylib.ZERO, limit - credit_used) if limit is not None else None
+            ),
+            "payment_due_days": terms.get("payment_due_days", 14) if terms else 14,
             "period_sales": moneylib.as_json(moneylib.total_sum(
                 order.get("total") for order in store_orders if order.get("status") != "Cancelled"
             )),
@@ -6511,12 +6831,19 @@ async def _supplier_store_management_snapshot(distributor_id: str, retailer_id: 
         raise HTTPException(404, "Store not found.")
     orders = await db.orders.find({
         "supplier_id": distributor_id, "retailer_id": retailer_id, "external_order": {"$ne": True},
-    }, {"_id": 0}).sort("created_at", -1).to_list(5000)
-    terms = await db.credit_terms.find_one(
+    }, {"_id": 0}).sort("created_at", -1).to_list(None)
+    terms_documents = await db.credit_terms.find(
         {"supplier_id": distributor_id, "retailer_id": retailer_id}, {"_id": 0},
-    ) or {}
+    ).to_list(2)
+    if len(terms_documents) > 1:
+        raise HTTPException(409, "Consignment terms are inconsistent; contact support.")
+    terms = terms_documents[0] if terms_documents else {}
     now = datetime.now(timezone.utc)
     delivered_orders = [order for order in orders if order.get("status") == "Delivered"]
+    outstanding = moneylib.total_sum(order_payment_totals(order)[1] for order in delivered_orders)
+    credit_used = await _consignment_outstanding_for_store(distributor_id, retailer_id)
+    raw_limit = terms.get("credit_limit", 0) if terms else 0
+    credit_limit = None if raw_limit is None else moneylib.q(raw_limit)
     due_orders = []
     overdue_balance = moneylib.ZERO
     for order in delivered_orders:
@@ -6562,11 +6889,15 @@ async def _supplier_store_management_snapshot(distributor_id: str, retailer_id: 
             "last_order_at": orders[0].get("created_at") if orders else None,
         },
         "credit": {
-            "credit_limit": moneylib.as_json(moneylib.q(terms.get("credit_limit", 0) or 0)),
-            "payment_due_days": int(terms.get("payment_due_days", 14) or 14),
-            "outstanding_balance": moneylib.as_json(moneylib.total_sum(
-                order_payment_totals(order)[1] for order in delivered_orders
-            )),
+            "consignment_enabled": terms.get("consignment_enabled", True) if terms else False,
+            "credit_limit": moneylib.as_json(
+                credit_limit
+            ),
+            "available_credit": moneylib.as_json(
+                max(moneylib.ZERO, credit_limit - credit_used) if credit_limit is not None else None
+            ),
+            "payment_due_days": terms.get("payment_due_days", 14) if terms else None,
+            "outstanding_balance": moneylib.as_json(outstanding),
             "overdue_balance": moneylib.as_json(overdue_balance),
             "overdue_order_count": sum(item["overdue"] for item in due_orders),
             "due_orders": due_orders,
@@ -6692,30 +7023,67 @@ async def update_store_credit_terms(
     )
     if not retailer:
         raise HTTPException(404, "Store not found.")
-    now = now_iso()
-    previous_terms = await db.credit_terms.find_one(
-        {"supplier_id": owner_id, "retailer_id": retailer_id}, {"_id": 0},
-    )
-    terms = {
-        "supplier_id": owner_id,
-        "retailer_id": retailer_id,
-        "supplier_name": user.get("business_name", ""),
-        "retailer_name": retailer.get("business_name") or (relationship or {}).get("retailer_name", ""),
-        "credit_limit": moneylib.as_json(moneylib.q(body.credit_limit)),
-        "payment_due_days": body.payment_due_days,
-        "updated_at": now,
-    }
-    await db.credit_terms.update_one(
-        {"supplier_id": owner_id, "retailer_id": retailer_id},
-        {"$set": terms, "$setOnInsert": {"created_at": now}},
-        upsert=True,
-    )
-    await log_financial_event(
-        "credit_terms_changed", user, "credit_terms", f"{owner_id}:{retailer_id}",
-        before={k: previous_terms.get(k) for k in ("credit_limit", "payment_due_days")} if previous_terms else None,
-        after={"credit_limit": terms["credit_limit"], "payment_due_days": terms["payment_due_days"]},
-    )
-    return terms
+    async def commit(session):
+        now = now_iso()
+        previous_documents = await db.credit_terms.find(
+            {"supplier_id": owner_id, "retailer_id": retailer_id}, {"_id": 0}, session=session,
+        ).to_list(2)
+        if len(previous_documents) > 1:
+            raise HTTPException(409, "Consignment terms are inconsistent; contact support.")
+        previous_terms = previous_documents[0] if previous_documents else None
+        consignment_enabled = (
+            body.consignment_enabled if body.consignment_enabled is not None
+            else previous_terms.get("consignment_enabled", True) if previous_terms else False
+        )
+        raw_credit_limit = body.credit_limit
+        terms = {
+            "supplier_id": owner_id,
+            "retailer_id": retailer_id,
+            "supplier_name": user.get("business_name", ""),
+            "retailer_name": retailer.get("business_name") or (relationship or {}).get("retailer_name", ""),
+            "consignment_enabled": consignment_enabled,
+            "credit_limit": None if raw_credit_limit is None else moneylib.as_json(moneylib.q(raw_credit_limit)),
+            "payment_due_days": body.payment_due_days,
+            "updated_at": now,
+        }
+        fields = ("consignment_enabled", "credit_limit", "payment_due_days")
+        if previous_terms and all(
+            previous_terms.get(field, True if field == "consignment_enabled" else None) == terms[field]
+            for field in fields
+        ):
+            return {**terms, "updated_at": previous_terms.get("updated_at", now)}
+        if previous_terms:
+            result = await db.credit_terms.update_one(
+                {"supplier_id": owner_id, "retailer_id": retailer_id},
+                {"$set": terms, "$inc": {"consignment_checkout_version": 1}}, session=session,
+            )
+        else:
+            terms_id = "credit-terms:" + hashlib.sha256(
+                f"{owner_id}:{retailer_id}".encode("utf-8"),
+            ).hexdigest()
+            result = await db.credit_terms.update_one(
+                {"_id": terms_id},
+                {"$set": terms, "$setOnInsert": {"created_at": now},
+                 "$inc": {"consignment_checkout_version": 1}}, upsert=True, session=session,
+            )
+        if result.matched_count == 0 and result.upserted_id is None:
+            raise HTTPException(409, "Consignment terms changed; reload and try again.")
+        await log_financial_event(
+            "credit_terms_changed", user, "credit_terms", f"{owner_id}:{retailer_id}",
+            before={k: previous_terms.get(k) for k in fields} if previous_terms else None,
+            after={k: terms[k] for k in fields}, session=session, audit_collection=audit_collection,
+        )
+        return terms
+
+    try:
+        audit_collection = await _commission_transactional_audit("Credit terms")
+        async with await client.start_session() as session:
+            return await session.with_transaction(commit)
+    except DuplicateKeyError as error:
+        raise HTTPException(409, "Consignment terms changed; reload and try again.") from error
+    except PyMongoError as error:
+        logger.exception("Credit terms transaction failed")
+        raise HTTPException(503, "Credit terms could not be saved; retry after checking the current terms.") from error
 
 
 @api.post("/supplier/orders/{oid}/payments")
@@ -6726,20 +7094,73 @@ async def record_order_payment(
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     user: dict = Depends(require_role("supplier")),
 ):
-    return await _idempotent(
-        f"order-payment:{oid}", user, idempotency_key, body.model_dump(mode="json"),
-        lambda: _record_order_payment(oid, body, warehouse_id, user),
-    )
-
-
-async def _record_order_payment(oid: str, body: OrderPaymentIn, warehouse_id: Optional[str], user: dict):
+    if not idempotency_key or not re.fullmatch(r"[A-Za-z0-9_\-:.]{8,128}", idempotency_key):
+        raise HTTPException(400, "A valid Idempotency-Key is required to record a payment.")
     require_supplier_permission(user, "finance")
     owner_id = supplier_owner_id(user)
     selected_warehouse_id = await supplier_warehouse_id(user, warehouse_id)
+    payload = body.model_dump(mode="json")
+    fingerprint = hashlib.sha256(json.dumps(
+        {"payment": payload, "warehouse_id": selected_warehouse_id},
+        sort_keys=True, ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+    request_id = hashlib.sha256(json.dumps(
+        [owner_id, user["id"], oid, idempotency_key], ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+    legacy_id = f"order-payment:{oid}:{user['id']}:{idempotency_key}"
+    legacy_fingerprint = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode()
+    ).hexdigest()
+
+    def replay(record):
+        if record["fingerprint"] != fingerprint:
+            raise HTTPException(422, "Idempotency-Key was already used with a different request.")
+        return record["response"]
+
+    async def commit(session):
+        record = await db.order_payment_requests.find_one({"_id": request_id}, session=session)
+        if record:
+            return replay(record)
+        legacy = await db.idempotency_keys.find_one({"_id": legacy_id}, session=session)
+        if legacy:
+            if legacy.get("fingerprint") != legacy_fingerprint:
+                raise HTTPException(422, "Idempotency-Key was already used with a different request.")
+            if legacy.get("state") != "done":
+                raise HTTPException(409, "A request with this Idempotency-Key is still being processed.")
+            response = legacy["response"]
+        else:
+            response = await _record_order_payment(
+                oid, body, owner_id, selected_warehouse_id, user, session, audit_collection,
+            )
+        await db.order_payment_requests.insert_one(
+            {"_id": request_id, "fingerprint": fingerprint, "response": response, "created_at": now_iso()},
+            session=session,
+        )
+        return response
+
+    try:
+        audit_collection = await _commission_transactional_audit("Order payments")
+        async with await client.start_session() as session:
+            return await session.with_transaction(commit)
+    except DuplicateKeyError:
+        record = await db.order_payment_requests.find_one({"_id": request_id})
+        if record:
+            return replay(record)
+        logger.exception("Order payment encountered an unexpected duplicate key")
+        raise HTTPException(503, "Payment status could not be confirmed; retry with the same key.")
+    except PyMongoError as error:
+        logger.exception("Order payment transaction failed")
+        raise HTTPException(503, "Payment status could not be confirmed; retry with the same key.") from error
+
+
+async def _record_order_payment(
+    oid: str, body: OrderPaymentIn, owner_id: str, selected_warehouse_id: Optional[str],
+    user: dict, session, audit_collection,
+):
     order_query = {"id": oid, "supplier_id": owner_id}
     if selected_warehouse_id:
         order_query["warehouse_id"] = selected_warehouse_id
-    order = await db.orders.find_one(order_query, {"_id": 0})
+    order = await db.orders.find_one(order_query, {"_id": 0}, session=session)
     if not order or order.get("external_order"):
         raise HTTPException(404, "Order not found.")
     if order.get("status") == "Cancelled":
@@ -6780,20 +7201,22 @@ async def _record_order_payment(oid: str, body: OrderPaymentIn, warehouse_id: Op
             "$inc": {"amount_paid": amount_value},
             "$push": {"payment_entries": entry},
             "$set": {"updated_at": now_iso()},
-        },
+        }, session=session,
     )
     if result.modified_count != 1:
         raise HTTPException(409, "Order balance changed. Refresh and try again.")
-    await sync_order_payment_fields(oid)
+    updated = await db.orders.find_one({"id": oid, "supplier_id": owner_id}, {"_id": 0}, session=session)
+    payment_fields = order_payment_fields(updated)
+    await db.orders.update_one({"id": oid, "supplier_id": owner_id}, {"$set": payment_fields}, session=session)
+    updated.update(payment_fields)
     await log_financial_event(
         "payment_recorded", user, "order", oid,
         before={"amount_paid": moneylib.as_json(paid_before), "balance": moneylib.as_json(balance)},
         after={"amount_paid": moneylib.as_json(paid_before + amount), "balance": moneylib.as_json(balance - amount)},
-        payment_entry_id=entry["id"], amount=amount_value,
+        payment_entry_id=entry["id"], amount=amount_value, session=session, audit_collection=audit_collection,
     )
-    updated = await db.orders.find_one({"id": oid}, {"_id": 0})
     terms = await db.credit_terms.find_one(
-        {"supplier_id": owner_id, "retailer_id": order.get("retailer_id")}, {"_id": 0},
+        {"supplier_id": owner_id, "retailer_id": order.get("retailer_id")}, {"_id": 0}, session=session,
     )
     return finance_order_view(updated, terms)
 
@@ -8663,6 +9086,8 @@ VALID_STATUS = ["Pending Payment", "Pending", "Processing", "In Transit", "Deliv
 async def apply_order_status(order: dict, status: str, actor_is_retailer: bool = False,
                              reason: Optional[str] = None, rejected: bool = False,
                              expected_status: Optional[str] = None) -> bool:
+    if order.get("payment_method") == "consignment" and order.get("status") == "Cancelled" and status != "Cancelled":
+        raise HTTPException(409, "გაუქმებული კონსიგნაციური შეკვეთის ხელახლა გააქტიურება დაუშვებელია.")
     now = now_iso()
     entry = {"status": status, "at": now}
     if reason:
@@ -8686,6 +9111,8 @@ async def apply_order_status(order: dict, status: str, actor_is_retailer: bool =
     query = {"id": order["id"]}
     if expected_status:
         query["status"] = expected_status
+    elif order.get("payment_method") == "consignment" and status != "Cancelled":
+        query["status"] = {"$ne": "Cancelled"}
     result = await db.orders.update_one(query, {"$set": set_fields})
     if result.modified_count != 1:
         return False
@@ -10050,7 +10477,7 @@ async def admin_user_overview(
     })
 
 
-async def _commission_transactional_audit():
+async def _commission_transactional_audit(operation="Commission changes"):
     if audit_db is None:
         return financial_audit_logs
     main_info, audit_info = await asyncio.gather(
@@ -10060,7 +10487,7 @@ async def _commission_transactional_audit():
     audit_hosts = {str(host).lower() for host in audit_info.get("hosts", [])}
     if (not main_info.get("setName") or main_info.get("setName") != audit_info.get("setName")
             or not main_hosts or main_hosts != audit_hosts):
-        raise HTTPException(503, "Commission changes require the audit database on the same MongoDB replica set.")
+        raise HTTPException(503, f"{operation} require the audit database on the same MongoDB replica set.")
     return safeguards.AppendOnlyCollection(lambda: client[audit_db.name]["financial_audit_logs"])
 
 
@@ -11215,6 +11642,50 @@ async def read_notification(notification_id: str, user: dict = Depends(get_curre
 
 
 # ---------- profile ----------
+@api.get("/supplier/minimum-order")
+async def get_supplier_minimum_order(user: dict = Depends(require_role("supplier"))):
+    if user.get("supplier_access_role", "global_admin") != "global_admin":
+        raise HTTPException(403, "მხოლოდ დისტრიბუტორის მფლობელს შეუძლია პარამეტრის მართვა.")
+    supplier_id = _require_distributor_owner(user)
+    supplier = await db.users.find_one(
+        {"id": supplier_id, "role": "supplier"},
+        {"_id": 0, "minimum_order_enabled": 1, "minimum_order_amount": 1},
+    )
+    if supplier is None:
+        raise HTTPException(404, "დისტრიბუტორი ვერ მოიძებნა.")
+    return {"enabled": supplier.get("minimum_order_enabled", False), "amount": supplier.get("minimum_order_amount")}
+
+
+@api.put("/supplier/minimum-order")
+async def update_supplier_minimum_order(
+    body: MinimumOrderSettingsIn, user: dict = Depends(require_role("supplier")),
+):
+    if user.get("supplier_access_role", "global_admin") != "global_admin":
+        raise HTTPException(403, "მხოლოდ დისტრიბუტორის მფლობელს შეუძლია პარამეტრის მართვა.")
+    supplier_id = _require_distributor_owner(user)
+    supplier = await db.users.find_one(
+        {"id": supplier_id, "role": "supplier"},
+        {"_id": 0, "minimum_order_enabled": 1, "minimum_order_amount": 1},
+    )
+    if supplier is None:
+        raise HTTPException(404, "დისტრიბუტორი ვერ მოიძებნა.")
+    before = {"enabled": supplier.get("minimum_order_enabled", False), "amount": supplier.get("minimum_order_amount")}
+    after = {"enabled": body.enabled, "amount": str(body.amount) if body.amount is not None else None}
+    if before != after:
+        query = {"id": supplier_id, "role": "supplier"}
+        for field in ("minimum_order_enabled", "minimum_order_amount"):
+            query[field] = supplier[field] if field in supplier else {"$exists": False}
+        result = await db.users.update_one(query, {
+            "$set": {"minimum_order_enabled": after["enabled"], "minimum_order_amount": after["amount"]},
+            "$push": {"minimum_order_history": {
+                "before": before, "after": after, "actor_id": user["id"], "at": now_iso(),
+            }},
+        })
+        if result.matched_count != 1:
+            raise HTTPException(409, "პარამეტრები შეიცვალა; განაახლეთ გვერდი და სცადეთ ხელახლა.")
+    return after
+
+
 @api.put("/profile")
 async def update_profile(body: ProfileIn, user: dict = Depends(get_current_user)):
     upd = {k: v for k, v in body.model_dump().items() if v is not None}

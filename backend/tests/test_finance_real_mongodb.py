@@ -2,13 +2,373 @@ import asyncio
 import os
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import pytest
 import httpx
-from pymongo.errors import OperationFailure
+from pymongo.errors import AutoReconnect, OperationFailure
 
 import server
 from conftest import validate_temporary_database
+
+
+@pytest.mark.skipif(
+    os.environ.get("FINANCE_REAL_MONGO_TESTS") != "1",
+    reason="Requires explicit opt-in to a real MongoDB replica set.",
+)
+@pytest.mark.parametrize("count,price,existing,expected", [
+    (10, "60.00", "0", 1),
+    (20, "13.00", "9", 7),
+    (30, "9.99", "0", 10),
+    (10, "60.00", "40", 1),
+])
+def test_consignment_concurrent_checkout_real_mongodb(count, price, existing, expected):
+    async def run():
+        previous_db, previous_client, previous_audit = server.db, server.client, server.audit_db
+        client = server.AsyncIOMotorClient(server.mongo_url)
+        name = f"consignment_test_{uuid.uuid4().hex}"
+        validate_temporary_database(name, "consignment_test_")
+        database = client[name]
+        store = {"id": "store", "role": "retailer", "business_name": "Store", "status": "active",
+                 "address": "Test street", "lat": 41.7, "lng": 44.8}
+        supplier = {"id": "supplier", "role": "supplier", "business_name": "Supplier", "status": "active"}
+        try:
+            server.db, server.client, server.audit_db = database, client, None
+            await database.users.insert_many([store, supplier])
+            await database.settings.insert_one({"id": "platform", "fee_type": "percent",
+                                                "fee_value": 3, "fee_payer": "supplier"})
+            await database.products.insert_one({"id": "product", "supplier_id": "supplier", "name": "Product",
+                                                "price_per_unit": float(price), "stock": 100, "moq": 1})
+            await database.store_distributor_connections.insert_one({
+                "id": "connection", "store_id": "store", "distributor_id": "supplier", "status": "APPROVED",
+            })
+            await database.credit_terms.insert_one({
+                "supplier_id": "supplier", "retailer_id": "store", "credit_limit": 100, "payment_due_days": 14,
+            })
+            if Decimal(existing):
+                await database.orders.insert_one({
+                    "id": "existing", "retailer_id": "store", "supplier_id": "supplier", "status": "Delivered",
+                    "payment_method": "consignment", "total": float(existing), "amount_paid": 0,
+                })
+            headers = {"Authorization": f"Bearer {server.create_token('store', store)}"}
+            body = {"items": [{"product_id": "product", "supplier_id": "supplier", "name": "Product",
+                               "quantity": 1, "unit_price": 0}], "delivery_address": "Test street",
+                    "payment_method": "consignment"}
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app), base_url="http://test",
+            ) as http:
+                responses = await asyncio.gather(*[
+                    http.post("/api/orders", json=body, headers={**headers, "Idempotency-Key": f"checkout-{i:04d}"})
+                    for i in range(count)
+                ])
+                statuses = [response.status_code for response in responses]
+                assert statuses.count(200) == expected, statuses
+                assert all(status in (200, 409) for status in statuses), statuses
+                successful_index = statuses.index(200)
+                replay = await http.post("/api/orders", json=body, headers={
+                    **headers, "Idempotency-Key": f"checkout-{successful_index:04d}",
+                })
+                assert replay.status_code == 200
+                assert replay.json() == responses[successful_index].json()
+                changed = await http.post("/api/orders", json={**body, "notes": "different"}, headers={
+                    **headers, "Idempotency-Key": f"checkout-{successful_index:04d}",
+                })
+                assert changed.status_code == 422
+                assert (await http.post("/api/orders", json=body, headers=headers)).status_code == 400
+            orders = await database.orders.find({"payment_method": "consignment"}).to_list(None)
+            balance = sum(Decimal(str(order["total"])) - Decimal(str(order.get("amount_paid", 0)))
+                          for order in orders)
+            assert balance <= Decimal("100.00")
+            assert len(orders) == expected + bool(Decimal(existing))
+            assert (await database.products.find_one({"id": "product"}))["stock"] == 100 - expected
+            assert await database.consignment_checkouts.count_documents({}) == expected
+        finally:
+            pending_push = tuple(server.web_push._tasks)
+            if pending_push:
+                await asyncio.gather(*pending_push, return_exceptions=True)
+            server.db, server.client, server.audit_db = previous_db, previous_client, previous_audit
+            await client.drop_database(name)
+            client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(
+    os.environ.get("FINANCE_REAL_MONGO_TESTS") != "1",
+    reason="Requires explicit opt-in to a real MongoDB replica set.",
+)
+def test_consignment_replay_payment_and_rollback_real_mongodb(monkeypatch):
+    async def run():
+        previous_db, previous_client, previous_audit = server.db, server.client, server.audit_db
+        client = server.AsyncIOMotorClient(server.mongo_url)
+        audit_client = server.AsyncIOMotorClient(server.mongo_url)
+        name = f"consignment_test_{uuid.uuid4().hex}"
+        audit_name = f"consignment_audit_test_{uuid.uuid4().hex}"
+        validate_temporary_database(name, "consignment_test_")
+        validate_temporary_database(audit_name, "consignment_audit_test_")
+        database = client[name]
+        audit_database = audit_client[audit_name]
+        store = {"id": "store", "role": "retailer", "business_name": "Store", "status": "active",
+                 "address": "Test street", "lat": 41.7, "lng": 44.8}
+        supplier = {"id": "supplier", "role": "supplier", "business_name": "Supplier", "status": "active"}
+        try:
+            server.db, server.client, server.audit_db = database, client, audit_database
+            await database.users.insert_many([store, supplier])
+            await database.settings.insert_one({"id": "platform", "fee_type": "percent",
+                                                "fee_value": 3, "fee_payer": "supplier"})
+            await database.products.insert_one({"id": "product", "supplier_id": "supplier", "name": "Product",
+                                                "price_per_unit": 60, "stock": 10, "moq": 1})
+            await database.store_distributor_connections.insert_one({
+                "id": "connection", "store_id": "store", "distributor_id": "supplier", "status": "APPROVED",
+            })
+            await database.credit_terms.insert_one({
+                "supplier_id": "supplier", "retailer_id": "store", "credit_limit": 100, "payment_due_days": 14,
+            })
+            store_headers = {"Authorization": f"Bearer {server.create_token('store', store)}"}
+            supplier_headers = {"Authorization": f"Bearer {server.create_token('supplier', supplier)}"}
+            body = {"items": [{"product_id": "product", "supplier_id": "supplier", "name": "Product",
+                               "quantity": 1, "unit_price": 0}], "delivery_address": "Test street",
+                    "payment_method": "consignment"}
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app), base_url="http://test",
+            ) as http:
+                duplicate_term = await database.credit_terms.insert_one({
+                    "supplier_id": "supplier", "retailer_id": "store", "credit_limit": 1000,
+                })
+                duplicate_headers = {**store_headers, "Idempotency-Key": "duplicate-terms-key"}
+                assert (await http.post("/api/orders", json=body, headers=duplicate_headers)).status_code == 409
+                assert await database.orders.count_documents({}) == 0
+                await database.credit_terms.delete_one({"_id": duplicate_term.inserted_id})
+                duplicate_connection = await database.store_distributor_connections.insert_one({
+                    "id": "duplicate", "store_id": "store", "distributor_id": "supplier", "status": "APPROVED",
+                })
+                duplicate_headers = {**store_headers, "Idempotency-Key": "duplicate-connection-key"}
+                assert (await http.post("/api/orders", json=body, headers=duplicate_headers)).status_code == 409
+                await database.store_distributor_connections.delete_one({"_id": duplicate_connection.inserted_id})
+                replay_headers = {**store_headers, "Idempotency-Key": "same-checkout-key"}
+                attempts = await asyncio.gather(*[
+                    http.post("/api/orders", json=body, headers=replay_headers) for _ in range(10)
+                ])
+                assert any(response.status_code == 200 for response in attempts)
+                assert all(response.status_code in (200, 409) for response in attempts)
+                order_id = next(response.json()["orders"][0]["id"] for response in attempts
+                                if response.status_code == 200)
+                assert await database.orders.count_documents({}) == 1
+                assert (await database.products.find_one({"id": "product"}))["stock"] == 9
+                next_headers = {**store_headers, "Idempotency-Key": "another-checkout-key"}
+                assert (await http.post("/api/orders", json=body, headers=next_headers)).status_code == 409
+                payment_headers = {**supplier_headers, "Idempotency-Key": "first-payment-key"}
+                payment = {"amount": 20, "method": "cash"}
+                payment_url = f"/api/supplier/orders/{order_id}/payments"
+                assert (await http.post(payment_url, json=payment, headers=supplier_headers)).status_code == 400
+                audit_before = await audit_database.financial_audit_logs.count_documents({"action": "payment_recorded"})
+                original_log = server.log_financial_event
+
+                async def fail_after_payment_audit(*args, **kwargs):
+                    await original_log(*args, **kwargs)
+                    raise RuntimeError("Injected payment audit failure")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(server, "log_financial_event", fail_after_payment_audit)
+                    with pytest.raises(RuntimeError, match="Injected payment audit failure"):
+                        await http.post(payment_url, json=payment, headers=payment_headers)
+                assert (await database.orders.find_one({"id": order_id}))["amount_paid"] == 0
+                assert await database.order_payment_requests.count_documents({}) == 0
+                assert await audit_database.financial_audit_logs.count_documents({"action": "payment_recorded"}) == audit_before
+                attempts = await asyncio.gather(*[
+                    http.post(payment_url, json=payment, headers=payment_headers) for _ in range(10)
+                ])
+                assert any(response.status_code == 200 for response in attempts)
+                assert all(response.status_code in (200, 503) for response in attempts)
+                paid = await http.post(payment_url, json=payment, headers=payment_headers)
+                assert paid.status_code == 200, paid.text
+                assert (await http.post(payment_url, json={"amount": 10, "method": "cash"},
+                                        headers=payment_headers)).status_code == 422
+                assert (await database.orders.find_one({"id": order_id}))["amount_paid"] == 20
+                assert await database.order_payment_requests.count_documents({}) == 1
+                assert await audit_database.financial_audit_logs.count_documents({"action": "payment_recorded"}) == audit_before + 1
+                class AmbiguousSession:
+                    def __init__(self, inner):
+                        self.inner = inner
+
+                    async def __aenter__(self):
+                        await self.inner.__aenter__()
+                        return self
+
+                    async def __aexit__(self, *args):
+                        return await self.inner.__aexit__(*args)
+
+                    async def with_transaction(self, callback):
+                        await self.inner.with_transaction(callback)
+                        raise AutoReconnect("Injected lost commit response")
+
+                class AmbiguousClient:
+                    def __getattr__(self, name):
+                        return getattr(client, name)
+
+                    def __getitem__(self, name):
+                        return client[name]
+
+                    async def start_session(self):
+                        return AmbiguousSession(await client.start_session())
+
+                uncertain_headers = {**supplier_headers, "Idempotency-Key": "uncertain-payment-key"}
+                with monkeypatch.context() as patch:
+                    patch.setattr(server, "client", AmbiguousClient())
+                    uncertain = await http.post(payment_url, json={"amount": 10, "method": "cash"},
+                                                headers=uncertain_headers)
+                assert uncertain.status_code == 503
+                recovered = await http.post(payment_url, json={"amount": 10, "method": "cash"},
+                                            headers=uncertain_headers)
+                assert recovered.status_code == 200
+                assert (await database.orders.find_one({"id": order_id}))["amount_paid"] == 30
+                assert await database.order_payment_requests.count_documents({}) == 2
+                assert await audit_database.financial_audit_logs.count_documents({"action": "payment_recorded"}) == audit_before + 2
+                accepted = await http.post("/api/orders", json=body, headers=next_headers)
+                assert accepted.status_code == 200, accepted.text
+                terms_url = "/api/supplier/stores/store/credit"
+                terms_update = {"credit_limit": 1000, "payment_due_days": 14}
+                terms_audit_before = await audit_database.financial_audit_logs.count_documents({
+                    "action": "credit_terms_changed",
+                })
+                with monkeypatch.context() as patch:
+                    patch.setattr(server, "log_financial_event", fail_after_payment_audit)
+                    with pytest.raises(RuntimeError, match="Injected payment audit failure"):
+                        await http.put(terms_url, json=terms_update, headers=supplier_headers)
+                assert (await database.credit_terms.find_one({"supplier_id": "supplier"}))["credit_limit"] == 100
+                assert await audit_database.financial_audit_logs.count_documents({
+                    "action": "credit_terms_changed",
+                }) == terms_audit_before
+                changed = await http.put(terms_url, json=terms_update, headers=supplier_headers)
+                assert changed.status_code == 200, changed.text
+                assert (await http.put(terms_url, json=terms_update, headers=supplier_headers)).status_code == 200
+                assert await audit_database.financial_audit_logs.count_documents({
+                    "action": "credit_terms_changed",
+                }) == terms_audit_before + 1
+                before_stock = (await database.products.find_one({"id": "product"}))["stock"]
+                before_orders = await database.orders.count_documents({})
+                before_movements = await database.inventory_movements.count_documents({})
+
+                async def fail_notification(*_args, **_kwargs):
+                    raise RuntimeError("Injected notification failure")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(server, "notify", fail_notification)
+                    with pytest.raises(RuntimeError, match="Injected notification failure"):
+                        await http.post("/api/orders", json=body, headers={
+                            **store_headers, "Idempotency-Key": "notification-failure-key",
+                        })
+                assert (await database.products.find_one({"id": "product"}))["stock"] == before_stock
+                assert await database.orders.count_documents({}) == before_orders
+                assert await database.inventory_movements.count_documents({}) == before_movements
+                assert await database.consignment_checkouts.find_one({
+                    "_id": "store:store:notification-failure-key",
+                }) is None
+                await database.products.insert_one({
+                    "id": "second", "supplier_id": "supplier", "name": "Second",
+                    "price_per_unit": 10, "stock": 0, "moq": 1,
+                })
+                before_stock = (await database.products.find_one({"id": "product"}))["stock"]
+                retry_body = {**body, "items": [
+                    *body["items"], {"product_id": "second", "supplier_id": "supplier",
+                                     "name": "Second", "quantity": 1, "unit_price": 0},
+                ]}
+                retry_headers = {**store_headers, "Idempotency-Key": "stock-retry-key"}
+                assert (await http.post("/api/orders", json=retry_body, headers=retry_headers)).status_code == 409
+                assert await database.consignment_checkouts.find_one({"_id": "store:store:stock-retry-key"}) is None
+                assert (await database.products.find_one({"id": "product"}))["stock"] == before_stock
+                await database.products.update_one({"id": "second"}, {"$set": {"stock": 1}})
+                retried = await http.post("/api/orders", json=retry_body, headers=retry_headers)
+                assert retried.status_code == 200, retried.text
+                cancelled = await http.put(f"/api/orders/{order_id}/status", json={"status": "Cancelled"},
+                                           headers=supplier_headers)
+                assert cancelled.status_code == 200, cancelled.text
+                reopened = await http.put(f"/api/orders/{order_id}/status", json={"status": "Pending"},
+                                          headers=supplier_headers)
+                assert reopened.status_code == 409, reopened.text
+        finally:
+            pending_push = tuple(server.web_push._tasks)
+            if pending_push:
+                await asyncio.gather(*pending_push, return_exceptions=True)
+            server.db, server.client, server.audit_db = previous_db, previous_client, previous_audit
+            await client.drop_database(name)
+            await client.drop_database(audit_name)
+            audit_client.close()
+            client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(
+    os.environ.get("FINANCE_REAL_MONGO_TESTS") != "1",
+    reason="Requires explicit opt-in to a real MongoDB replica set.",
+)
+def test_minimum_order_real_database_and_authenticated_api():
+    async def run():
+        previous_db, previous_client = server.db, server.client
+        test_client = server.AsyncIOMotorClient(
+            server.mongo_url, **server.safeguards.mongo_client_options(server.mongo_url, os.environ),
+        )
+        database_name = f"minimum_test_{uuid.uuid4().hex}"
+        validate_temporary_database(database_name, "minimum_test_")
+        database = test_client[database_name]
+        supplier = {"id": "supplier", "role": "supplier", "business_name": "Supplier", "status": "active"}
+        other_supplier = {"id": "other-supplier", "role": "supplier", "business_name": "Other", "status": "active"}
+        store = {
+            "id": "store", "role": "retailer", "business_name": "Store", "status": "active",
+            "address": "Test street", "lat": 41.7, "lng": 44.8,
+        }
+        try:
+            server.db, server.client = database, test_client
+            await database.users.insert_many([supplier, other_supplier, store])
+            await database.products.insert_one({
+                "id": "product", "supplier_id": supplier["id"], "name": "Product",
+                "price_per_unit": 199.99, "stock": 5, "moq": 1,
+            })
+            await database.store_distributor_connections.insert_one({
+                "id": "connection", "store_id": store["id"], "distributor_id": supplier["id"],
+                "status": "APPROVED",
+            })
+            headers = lambda user: {"Authorization": f"Bearer {server.create_token(user['id'], user)}"}
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app), base_url="http://test",
+            ) as http:
+                body = {"enabled": True, "amount": "200.00"}
+                assert (await http.put("/api/supplier/minimum-order", headers=headers(store), json=body)).status_code == 403
+                saved = await http.put("/api/supplier/minimum-order", headers=headers(supplier), json=body)
+                assert saved.status_code == 200, saved.text
+                assert (await http.get("/api/supplier/minimum-order", headers=headers(supplier))).json() == body
+                assert (await http.get("/api/supplier/minimum-order", headers=headers(other_supplier))).json() == {
+                    "enabled": False, "amount": None,
+                }
+                cart = await http.post("/api/cart/prices", headers=headers(store), json={"product_ids": ["product"]})
+                assert cart.status_code == 200, cart.text
+                assert cart.json()[0]["minimum_order_amount"] == "200.00"
+                order_body = {
+                    "items": [{"product_id": "product", "supplier_id": supplier["id"], "name": "forged",
+                               "quantity": 1, "unit_price": 999}],
+                    "delivery_address": "Test street", "payment_method": "cash",
+                }
+                rejected = await http.post("/api/orders", headers=headers(store), json=order_body)
+                assert rejected.status_code == 409, rejected.text
+                assert rejected.json()["detail"]["missing"] == 0.01
+                assert await database.orders.count_documents({}) == 0
+                await database.products.update_one({"id": "product"}, {"$set": {"price_per_unit": 200}})
+                accepted = await http.post("/api/orders", headers=headers(store), json=order_body)
+                assert accepted.status_code == 200, accepted.text
+                assert accepted.json()["orders"][0]["total"] == 200
+                assert await database.orders.count_documents({"supplier_id": supplier["id"]}) == 1
+                stored = await database.users.find_one({"id": supplier["id"]})
+                assert stored["minimum_order_history"][0]["after"] == body
+        finally:
+            pending_push = tuple(server.web_push._tasks)
+            if pending_push:
+                await asyncio.gather(*pending_push, return_exceptions=True)
+            server.db, server.client = previous_db, previous_client
+            await test_client.drop_database(database_name)
+            test_client.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.skipif(
