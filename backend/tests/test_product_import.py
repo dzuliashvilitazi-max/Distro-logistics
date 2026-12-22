@@ -36,37 +36,60 @@ class _Products:
     def __init__(self):
         self.rows = []
 
+    @staticmethod
+    def matches(row, query):
+        for key, value in query.items():
+            if key == "$or":
+                if not any(_Products.matches(row, branch) for branch in value):
+                    return False
+            elif isinstance(value, dict) and "$exists" in value:
+                if (key in row) != value["$exists"]:
+                    return False
+            elif isinstance(value, dict) and "$lte" in value:
+                if row.get(key) is None or row[key] > value["$lte"]:
+                    return False
+            elif isinstance(value, dict) and "$gt" in value:
+                if row.get(key) is None or row[key] <= value["$gt"]:
+                    return False
+            elif row.get(key) != value:
+                return False
+        return True
+
     def find(self, query=None, projection=None):
         query = query or {}
-        return _Cursor([row for row in self.rows if all(row.get(key) == value for key, value in query.items())])
+        return _Cursor([row for row in self.rows if self.matches(row, query)])
 
-    async def find_one(self, query, projection=None):
-        return next((copy.deepcopy(row) for row in self.rows if all(row.get(key) == value for key, value in query.items())), None)
+    async def find_one(self, query, projection=None, session=None):
+        return next((copy.deepcopy(row) for row in self.rows if self.matches(row, query)), None)
 
     async def insert_one(self, doc, session=None):
         self.rows.append(copy.deepcopy(doc))
 
-    async def update_one(self, query, update):
-        row = next((item for item in self.rows if all(item.get(key) == value for key, value in query.items())), None)
+    async def update_one(self, query, update, session=None):
+        row = next((item for item in self.rows if self.matches(item, query)), None)
         if row:
             row.update(copy.deepcopy(update.get("$set", {})))
+        return type("Result", (), {"matched_count": int(bool(row))})()
 
-    async def delete_one(self, query):
-        row = next((item for item in self.rows if all(item.get(key) == value for key, value in query.items())), None)
+    async def delete_one(self, query, session=None):
+        row = next((item for item in self.rows if self.matches(item, query)), None)
         if row:
             self.rows.remove(row)
             return type("Result", (), {"deleted_count": 1})()
         return type("Result", (), {"deleted_count": 0})()
 
     async def bulk_write(self, operations, ordered=True, session=None):
+        matched = 0
         for operation in operations:
             query = operation._filter
-            row = next((item for item in self.rows if all(item.get(key) == value for key, value in query.items())), None)
+            row = next((item for item in self.rows if self.matches(item, query)), None)
             update = operation._doc
             if row:
+                matched += 1
                 row.update(copy.deepcopy(update.get("$set", {})))
             elif operation._upsert:
                 self.rows.append(copy.deepcopy(update["$setOnInsert"]))
+        return type("Result", (), {"matched_count": matched})()
 
 
 class _Categories:
@@ -84,6 +107,7 @@ class _Categories:
 class _MemoryDB:
     def __init__(self):
         self.products = _Products()
+        self.warehouse_inventory = _Products()
         self.categories = _Categories()
         self.account_activity = _Products()
 
@@ -97,6 +121,9 @@ class _Session:
 
     def start_transaction(self):
         return self
+
+    async def with_transaction(self, callback):
+        return await callback(None)
 
 
 class _MongoClient:

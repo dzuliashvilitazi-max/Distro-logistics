@@ -78,14 +78,20 @@ def mock_guarded_order_insert(monkeypatch):
     def install(database):
         import server
 
-        async def insert(orders, reconciliation=None):
+        async def insert(orders, reconciliation=None, stock_lines=None, notifications=None):
             for supplier_id in {order["supplier_id"] for order in orders}:
                 supplier = await database.users.find_one({"id": supplier_id, "role": "supplier"})
                 if not supplier or supplier.get("status") == "suspended" or supplier.get("billing_frozen"):
                     raise server.HTTPException(403, "Distributor ordering is temporarily suspended.")
+            for notice in notifications or []:
+                await server.notify(
+                    notice["supplier_id"], notice["text"], "order", order_id=notice["order_id"],
+                    session=None, schedule_push=False,
+                )
             await database.orders.insert_many([dict(order) for order in orders])
             if reconciliation is not None:
                 await database.checkout_reconciliations.insert_one(dict(reconciliation))
+            return []
 
         monkeypatch.setattr(server, "_insert_orders_with_suspension_guard", insert)
     return install

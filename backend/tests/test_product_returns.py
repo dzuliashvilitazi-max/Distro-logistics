@@ -32,6 +32,22 @@ def returns_client(monkeypatch):
     asyncio.run(seed())
     monkeypatch.setattr(server, "db", database)
 
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def with_transaction(self, callback):
+            return await callback(None)
+
+    class Client:
+        async def start_session(self):
+            return Session()
+
+    monkeypatch.setattr(server, "client", Client())
+
     async def noop(*_args, **_kwargs):
         return None
 
@@ -233,6 +249,19 @@ def test_return_quantity_is_limited_and_rejection_does_not_change_stock(returns_
     assert rejected.status_code == 200
     assert rejected.json()["status"] == "REJECTED"
     assert asyncio.run(database.warehouse_inventory.find_one({"product_id": "product-1"}))["stock"] == 7
+
+
+def test_legacy_returned_quantity_and_pending_requests_both_limit_returns(returns_client):
+    client, database = returns_client
+    order = asyncio.run(database.orders.find_one({"id": "order-1"}))
+    order["items"][0]["returned_quantity"] = 2
+    asyncio.run(database.orders.update_one({"id": "order-1"}, {"$set": {"items": order["items"]}}))
+    body = {"order_id": "order-1", "product_id": "product-1", "quantity": 2,
+            "reason": "damaged", "comment": "Damaged."}
+    assert client.post("/api/returns", json=body).status_code == 201
+    response = client.post("/api/returns", json=body)
+    assert response.status_code == 409
+    assert response.json()["detail"]["remaining"] == 1
 
 
 def test_return_lists_are_role_scoped(returns_client):

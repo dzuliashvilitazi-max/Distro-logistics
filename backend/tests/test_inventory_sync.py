@@ -11,13 +11,26 @@ import server
 
 def matches(document, query):
     for key, expected in query.items():
+        if key == "$or":
+            if not any(matches(document, option) for option in expected):
+                return False
+            continue
+        if key == "$expr":
+            quantity = expected["$gte"][1]
+            if document.get("stock", 0) - document.get("reserved_stock", 0) < quantity:
+                return False
+            continue
         value = document.get(key)
         if isinstance(expected, dict):
+            if "$exists" in expected and (key in document) != expected["$exists"]:
+                return False
             if "$in" in expected and value not in expected["$in"]:
                 return False
             if "$ne" in expected and value == expected["$ne"]:
                 return False
             if "$gte" in expected and (value is None or value < expected["$gte"]):
+                return False
+            if "$lte" in expected and (value is None or value > expected["$lte"]):
                 return False
         elif value != expected:
             return False
@@ -74,6 +87,10 @@ class Collection:
             doc.update(update.get("$set", {}))
             self.rows.append(doc)
         return Result(0)
+
+    async def find_one_and_update(self, query, update, **_kwargs):
+        result = await self.update_one(query, update)
+        return await self.find_one(query) if result.matched_count else None
 
 
 USER = {"id": "supplier-1", "role": "supplier", "business_name": "Distro", "identification_number": "1"}

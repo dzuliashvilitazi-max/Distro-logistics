@@ -139,10 +139,10 @@ export default function ReturnsDashboard() {
                   {row.decision_comment && <p className="mt-1 text-foreground">{row.decision_comment}</p>}
                 </td>
                 {isSupplier && <td className="px-4 py-3 text-right">
-                  {["PENDING", "APPROVING"].includes(row.status) && (
+                  {(["PENDING", "APPROVING"].includes(row.status) || row.commission_update_pending) && (
                     <div className="flex justify-end gap-2">
                       <Button size="sm" onClick={() => openDecision(row, "APPROVED")} data-testid={`return-approve-${row.id}`}>
-                        <Check className="mr-1 h-4 w-4" />{row.status === "APPROVING" ? t("returns.retry") : t("returns.approve")}
+                        <Check className="mr-1 h-4 w-4" />{row.status === "PENDING" ? t("returns.approve") : t("returns.retry")}
                       </Button>
                       {row.status === "PENDING" && (
                         <Button size="sm" variant="outline" className="text-rose-600" onClick={() => openDecision(row, "REJECTED")} data-testid={`return-reject-${row.id}`}>

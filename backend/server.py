@@ -2067,6 +2067,8 @@ async def list_supplier_warehouses(user: dict = Depends(require_role("supplier")
         by_warehouse.setdefault(row["warehouse_id"], []).append({
             "product_id": row["product_id"], "name": product_names.get(row["product_id"], ""),
             "stock": int(row.get("stock", 0)),
+            "reserved_stock": int(row.get("reserved_stock", 0) or 0),
+            "available_stock": int(row.get("stock", 0) or 0) - int(row.get("reserved_stock", 0) or 0),
         })
     for warehouse in warehouses:
         warehouse["stock_items"] = by_warehouse.get(warehouse["id"], [])
@@ -2164,7 +2166,7 @@ async def _delete_supplier_warehouse(warehouse_id: str, user: dict):
         raise HTTPException(404, "Warehouse not found.")
     active_orders = await db.orders.count_documents({
         "supplier_id": owner_id, "warehouse_id": warehouse_id,
-        "status": {"$in": ["Pending", "Processing", "In Transit"]},
+        "status": {"$in": ["Pending Payment", "Pending", "Processing", "In Transit"]},
     })
     if active_orders:
         raise HTTPException(409, "ფილიალს აქვს აქტიური შეკვეთები და ვერ წაიშლება.")
@@ -2180,11 +2182,37 @@ async def _delete_supplier_warehouse(warehouse_id: str, user: dict):
             f"{open_orders} შეკვეთა). წაშლა დაშვებულია მხოლოდ დავალიანების სრულად დაფარვის შემდეგ.",
         )
     await log_financial_event("warehouse_deleted", user, "warehouse", warehouse_id, before={"debt": 0.0})
-    await db.warehouse_inventory.delete_many({"supplier_id": owner_id, "warehouse_id": warehouse_id})
-    await db.products.update_many(
-        {"supplier_id": owner_id, "warehouse_id": warehouse_id}, {"$set": {"warehouse_id": None}},
-    )
-    await db.supplier_warehouses.delete_one({"id": warehouse_id, "supplier_id": owner_id})
+    async def delete(session):
+        locked = await db.supplier_warehouses.update_one(
+            {"id": warehouse_id, "supplier_id": owner_id},
+            {"$inc": {"inventory_revision": 1}}, session=session,
+        )
+        if locked.matched_count != 1:
+            raise HTTPException(404, "Warehouse not found.")
+        active = await db.orders.count_documents({
+            "supplier_id": owner_id, "warehouse_id": warehouse_id,
+            "status": {"$in": ["Pending Payment", "Pending", "Processing", "In Transit"]},
+        }, session=session)
+        if active:
+            raise HTTPException(409, "ფილიალს აქვს აქტიური შეკვეთები და ვერ წაიშლება.")
+        pending = await db.warehouse_inventory.find_one({
+            "supplier_id": owner_id, "warehouse_id": warehouse_id, "reserved_stock": {"$gt": 0},
+        }, session=session)
+        if pending:
+            raise HTTPException(409, "Warehouse has pending inventory reservations.")
+        await db.warehouse_inventory.delete_many({"supplier_id": owner_id, "warehouse_id": warehouse_id}, session=session)
+        await db.products.update_many(
+            {"supplier_id": owner_id, "warehouse_id": warehouse_id},
+            {"$set": {"warehouse_id": None}}, session=session,
+        )
+        await db.supplier_warehouses.delete_one({"id": warehouse_id, "supplier_id": owner_id}, session=session)
+
+    try:
+        async with await client.start_session() as session:
+            await session.with_transaction(delete)
+    except PyMongoError as error:
+        logger.exception("Could not confirm warehouse deletion for %s", warehouse_id)
+        raise HTTPException(503, "Warehouse deletion could not be confirmed; retry.") from error
     return {"status": "deleted", "id": warehouse_id}
 
 
@@ -2234,11 +2262,13 @@ async def transfer_warehouse_stock(
     source = await db.warehouse_inventory.find_one({
         "supplier_id": owner_id, "product_id": body.product_id, "warehouse_id": body.from_warehouse_id,
     }, {"_id": 0})
-    if not source or int(source.get("stock", 0)) < body.quantity:
+    if not source or int(source.get("stock", 0)) - int(source.get("reserved_stock", 0) or 0) < body.quantity:
         raise HTTPException(409, "Insufficient stock at the source warehouse.")
     result = await db.warehouse_inventory.update_one(
         {"supplier_id": owner_id, "product_id": body.product_id, "warehouse_id": body.from_warehouse_id,
-         "stock": {"$gte": body.quantity}},
+         "$expr": {"$gte": [
+             {"$subtract": ["$stock", {"$ifNull": ["$reserved_stock", 0]}]}, body.quantity,
+         ]}},
         {"$inc": {"stock": -body.quantity}, "$set": {"updated_at": now_iso()}},
     )
     if not result.modified_count:
@@ -2281,11 +2311,14 @@ async def assign_central_stock(
     query = {"supplier_id": owner_id, "$or": [{"warehouse_id": None}, {"warehouse_id": {"$exists": False}}, {"warehouse_id": ""}]}
     if body.product_ids is not None:
         query["id"] = {"$in": body.product_ids}
-    products = await db.products.find(query, {"_id": 0, "id": 1, "stock": 1}).to_list(None)
+    products = await db.products.find(query, {"_id": 0, "id": 1, "stock": 1, "reserved_stock": 1}).to_list(None)
+    if any(int(product.get("reserved_stock", 0) or 0) for product in products):
+        raise HTTPException(409, "Central stock with pending reservations cannot be moved.")
     assigned = 0
     for product in products:
         claimed = await db.products.update_one(
-            {"id": product["id"], "supplier_id": owner_id, "$or": query["$or"]},
+            {"id": product["id"], "supplier_id": owner_id, "$or": query["$or"],
+             "reserved_stock": {"$in": [None, 0]}},
             {"$set": {"warehouse_id": body.warehouse_id}},
         )
         if not claimed.modified_count:
@@ -2488,7 +2521,8 @@ async def me(user: dict = Depends(get_current_user)):
 async def _apply_regional_product_stock(products: List[dict], city: Optional[str] = None,
                                         warehouse_id: Optional[str] = None,
                                         fallback_address: Optional[str] = None,
-                                        include_missing: bool = False) -> List[dict]:
+                                        include_missing: bool = False,
+                                        available_stock: bool = True) -> List[dict]:
     if not products:
         return products
     warehouse_collection = getattr(db, "supplier_warehouses", None)
@@ -2556,12 +2590,16 @@ async def _apply_regional_product_stock(products: List[dict], city: Optional[str
             if stock.get("warehouse_id") != selected_id:
                 continue
             quantity = stock.get("stock")
-            stock_by_product[stock["product_id"]] = (int(quantity) if quantity is not None else None, stock.get("warehouse_id"))
+            reserved = int(stock.get("reserved_stock", 0) or 0)
+            stock_by_product[stock["product_id"]] = (
+                int(quantity) if quantity is not None else None, reserved, stock.get("warehouse_id"),
+            )
         else:
-            current, _warehouse = stock_by_product.get(stock["product_id"], (0, None))
+            current, reserved, _warehouse = stock_by_product.get(stock["product_id"], (0, 0, None))
             quantity = stock.get("stock")
             stock_by_product[stock["product_id"]] = (
-                current + int(quantity) if current is not None and quantity is not None else None, None,
+                current + int(quantity) if current is not None and quantity is not None else None,
+                reserved + int(stock.get("reserved_stock", 0) or 0), None,
             )
     for product in products:
         routed = routed_by_supplier.get(product.get("supplier_id"))
@@ -2569,17 +2607,33 @@ async def _apply_regional_product_stock(products: List[dict], city: Optional[str
             regional_stock = stock_by_product.get(product.get("id"))
             if regional_stock:
                 product["warehouse_id"] = routed
-                product["stock"] = regional_stock[0]
+                product["physical_stock"], product["reserved_stock"], _ = regional_stock
+                product["available_stock"] = (
+                    product["physical_stock"] - product["reserved_stock"]
+                    if product["physical_stock"] is not None else None
+                )
+                product["stock"] = product["available_stock"] if available_stock else product["physical_stock"]
             else:
                 product["warehouse_id"] = routed if include_missing else None
                 product["stock"] = None if include_missing else 0
             continue
         if product.get("id") in stock_by_product:
-            product["stock"], product["warehouse_id"] = stock_by_product[product["id"]]
+            product["physical_stock"], product["reserved_stock"], product["warehouse_id"] = stock_by_product[product["id"]]
+            product["available_stock"] = (
+                product["physical_stock"] - product["reserved_stock"]
+                if product["physical_stock"] is not None else None
+            )
+            product["stock"] = product["available_stock"] if available_stock else product["physical_stock"]
         else:
             product["warehouse_id"] = None
             if city_filtered or warehouse_id and warehouse_id not in {"all", ""} or fallback_address:
                 product["stock"] = None if include_missing else 0
+            elif product.get("stock") is not None:
+                product["physical_stock"] = int(product["stock"])
+                product["reserved_stock"] = int(product.get("reserved_stock", 0) or 0)
+                product["available_stock"] = product["physical_stock"] - product["reserved_stock"]
+                if available_stock:
+                    product["stock"] = product["available_stock"]
     return products
 
 
@@ -2705,11 +2759,12 @@ async def _warehouse_for_supplier_location(
 async def reserve_product_stock(
     supplier_id: str, product_id: str, warehouse_id: Optional[str], quantity: int, session=None,
 ) -> bool:
+    available = {"$gte": [{"$subtract": ["$stock", {"$ifNull": ["$reserved_stock", 0]}]}, quantity]}
     inventory = getattr(db, "warehouse_inventory", None)
     if inventory is not None and warehouse_id:
         result = await inventory.update_one(
             {"supplier_id": supplier_id, "product_id": product_id, "warehouse_id": warehouse_id,
-             "stock": {"$gte": quantity}},
+             "$expr": available},
             {"$inc": {"stock": -quantity}, "$set": {"updated_at": now_iso()}},
             **({"session": session} if session is not None else {}),
         )
@@ -2717,7 +2772,7 @@ async def reserve_product_stock(
             return True
         return False
     result = await db.products.update_one(
-        {"id": product_id, "supplier_id": supplier_id, "stock": {"$gte": quantity}},
+        {"id": product_id, "supplier_id": supplier_id, "$expr": available},
         {"$inc": {"stock": -quantity}},
         **({"session": session} if session is not None else {}),
     )
@@ -2729,12 +2784,90 @@ async def available_product_stock(supplier_id: str, product_id: str, warehouse_i
     if inventory is not None and warehouse_id:
         stock = await inventory.find_one(
             {"supplier_id": supplier_id, "product_id": product_id, "warehouse_id": warehouse_id},
-            {"_id": 0, "stock": 1},
+            {"_id": 0, "stock": 1, "reserved_stock": 1},
         )
         if stock:
-            return int(stock.get("stock", 0) or 0)
+            return int(stock.get("stock", 0) or 0) - int(stock.get("reserved_stock", 0) or 0)
         return 0
+    product = await db.products.find_one(
+        {"id": product_id, "supplier_id": supplier_id}, {"_id": 0, "stock": 1, "reserved_stock": 1},
+    )
+    if product:
+        return int(product.get("stock", 0) or 0) - int(product.get("reserved_stock", 0) or 0)
     return int(fallback or 0)
+
+
+def _inventory_target(supplier_id, product_id, warehouse_id):
+    if warehouse_id:
+        return db.warehouse_inventory, {
+            "supplier_id": supplier_id, "product_id": product_id, "warehouse_id": warehouse_id,
+        }
+    return db.products, {"id": product_id, "supplier_id": supplier_id}
+
+
+async def set_physical_stock(supplier_id, product_id, warehouse_id, quantity, session=None):
+    collection, key = _inventory_target(supplier_id, product_id, warehouse_id)
+    options = {"session": session} if session is not None else {}
+    if warehouse_id:
+        await collection.update_one(
+            key, {"$setOnInsert": {"id": str(uuid.uuid4()), **key, "stock": 0}},
+            upsert=True, **options,
+        )
+    result = await collection.update_one(
+        {**key, "$or": [{"reserved_stock": {"$exists": False}}, {"reserved_stock": {"$lte": quantity}}]},
+        {"$set": {"stock": quantity, "updated_at": now_iso()}}, **options,
+    )
+    if result.matched_count != 1:
+        raise HTTPException(409, "Physical stock cannot be lower than reserved stock.")
+
+
+async def reserve_order_inventory(lines, session):
+    for line in lines:
+        quantity = int(line["quantity"])
+        if quantity <= 0:
+            raise HTTPException(400, "Order quantity must be positive.")
+        product = await db.products.update_one(
+            {"id": line["product_id"], "supplier_id": line["supplier_id"]},
+            {"$inc": {"inventory_revision": 1}}, session=session,
+        )
+        if product.matched_count != 1:
+            raise HTTPException(409, "The ordered product is no longer available.")
+        if line.get("warehouse_id"):
+            warehouse = await db.supplier_warehouses.update_one(
+                {"id": line["warehouse_id"], "supplier_id": line["supplier_id"], "active": True},
+                {"$inc": {"inventory_revision": 1}}, session=session,
+            )
+            if warehouse.matched_count != 1:
+                raise HTTPException(409, "The selected warehouse is no longer available.")
+        collection, key = _inventory_target(line["supplier_id"], line["product_id"], line.get("warehouse_id"))
+        result = await collection.update_one({
+            **key,
+            "$expr": {"$gte": [{"$subtract": ["$stock", {"$ifNull": ["$reserved_stock", 0]}]}, quantity]},
+        }, {"$inc": {"reserved_stock": quantity}}, session=session)
+        if result.modified_count != 1:
+            raise HTTPException(409, "Stock changed. Refresh availability and try again.")
+
+
+async def finish_order_inventory(order, consume, session):
+    for item in order.get("items", []):
+        quantity = int(item["quantity"])
+        collection, key = _inventory_target(order["supplier_id"], item["product_id"], order.get("warehouse_id"))
+        increments = {"reserved_stock": -quantity}
+        query = {**key, "reserved_stock": {"$gte": quantity}}
+        if consume:
+            increments["stock"] = -quantity
+            query["stock"] = {"$gte": quantity}
+        result = await collection.update_one(query, {"$inc": increments}, session=session)
+        if result.modified_count != 1:
+            raise HTTPException(409, "Order inventory reservation is inconsistent; contact support.")
+    if consume and order.get("items"):
+        await db.inventory_movements.insert_many([{
+            "id": str(uuid.uuid4()), "type": "sale", "sale_source": "app",
+            "reference": order.get("checkout_id", order["id"]),
+            "supplier_id": order["supplier_id"], "product_id": item["product_id"],
+            "warehouse_id": order.get("warehouse_id"), "quantity": -int(item["quantity"]),
+            "created_at": now_iso(),
+        } for item in order["items"]], session=session)
 
 
 async def release_product_stock(supplier_id: str, product_id: str, warehouse_id: Optional[str], quantity: int) -> None:
@@ -2911,6 +3044,7 @@ async def list_products(category: Optional[str] = None, supplier_id: Optional[st
     docs = await _apply_regional_product_stock(
         docs, city if not is_supplier else None, selected_warehouse_id,
         (user or {}).get("city") if is_retailer else None, include_missing=is_retailer,
+        available_stock=not is_supplier,
     )
     if regional_warehouse_ids is not None:
         docs = [
@@ -4588,13 +4722,10 @@ async def update_product(
     if warehouse_collection is None or (
         selected_warehouse_id is None and warehouse_id is None and not prod.get("warehouse_id")
     ):
-        update_data["stock"] = stock_amount
+        await set_physical_stock(owner_id, pid, None, stock_amount)
+    if selected_warehouse_id:
+        await set_physical_stock(owner_id, pid, selected_warehouse_id, stock_amount)
     if user.get("supplier_access_role") == "branch_manager":
-        await db.warehouse_inventory.update_one(
-            {"supplier_id": owner_id, "product_id": pid, "warehouse_id": selected_warehouse_id},
-            {"$set": {"stock": stock_amount, "updated_at": now_iso()}},
-            upsert=True,
-        )
         updated = dict(prod)
         updated["stock"] = stock_amount
         await record_account_activity(owner_id, "product_updated", user["id"], pid)
@@ -4606,15 +4737,6 @@ async def update_product(
     update_data.update(complete_product_media(update_data, prod))
     await db.products.update_one({"id": pid, "supplier_id": owner_id}, {"$set": update_data})
     product_images.schedule(db, [pid])
-    inventory_collection = getattr(db, "warehouse_inventory", None)
-    if selected_warehouse_id and inventory_collection is not None:
-        await inventory_collection.update_one(
-            {"supplier_id": owner_id, "product_id": pid, "warehouse_id": selected_warehouse_id},
-            {"$set": {"stock": stock_amount, "updated_at": now_iso()},
-             "$setOnInsert": {"id": str(uuid.uuid4()), "supplier_id": owner_id,
-                              "product_id": pid, "warehouse_id": selected_warehouse_id}},
-            upsert=True,
-        )
     updated = await db.products.find_one({"id": pid, "supplier_id": owner_id}, {"_id": 0})
     if selected_warehouse_id:
         updated["stock"] = stock_amount
@@ -4628,7 +4750,23 @@ async def delete_product(pid: str, user: dict = Depends(require_role("supplier")
     if user.get("supplier_access_role", "global_admin") != "global_admin":
         raise HTTPException(403, "Only the distributor owner can remove shared products.")
     owner_id = supplier_owner_id(user)
-    res = await db.products.delete_one({"id": pid, "supplier_id": owner_id})
+    async def delete(session):
+        product = await db.products.find_one({"id": pid, "supplier_id": owner_id}, session=session)
+        if not product:
+            raise HTTPException(404, "Product not found")
+        warehouse_reservation = await db.warehouse_inventory.find_one(
+            {"supplier_id": owner_id, "product_id": pid, "reserved_stock": {"$gt": 0}}, session=session,
+        )
+        if product.get("reserved_stock", 0) or warehouse_reservation:
+            raise HTTPException(409, "A product with pending reservations cannot be removed.")
+        return await db.products.delete_one({"id": pid, "supplier_id": owner_id}, session=session)
+
+    try:
+        async with await client.start_session() as session:
+            res = await session.with_transaction(delete)
+    except PyMongoError as error:
+        logger.exception("Could not confirm product deletion for %s", pid)
+        raise HTTPException(503, "Product deletion could not be confirmed; retry.") from error
     if res.deleted_count == 0:
         raise HTTPException(404, "Product not found")
     await record_account_activity(owner_id, "product_deleted", user["id"], pid)
@@ -4744,16 +4882,27 @@ async def _guard_supplier_order_writes(supplier_ids, session):
             raise HTTPException(403, "Distributor ordering is temporarily suspended.")
 
 
-async def _insert_orders_with_suspension_guard(orders, reconciliation=None):
+async def _insert_orders_with_suspension_guard(orders, reconciliation=None, stock_lines=None, notifications=None):
     async def commit(session):
         await _guard_supplier_order_writes((order["supplier_id"] for order in orders), session)
+        if stock_lines is not None:
+            await reserve_order_inventory(stock_lines, session)
         await db.orders.insert_many([dict(order) for order in orders], session=session)
         if reconciliation is not None:
             await db.checkout_reconciliations.insert_one(dict(reconciliation), session=session)
+        pending_push = []
+        for notice in notifications or []:
+            notification = await notify(
+                notice["supplier_id"], notice["text"], "order", order_id=notice["order_id"],
+                session=session, schedule_push=False,
+            )
+            if notification:
+                pending_push.append(notification)
+        return pending_push
 
     try:
         async with await client.start_session() as session:
-            await session.with_transaction(commit)
+            return await session.with_transaction(commit)
     except PyMongoError as error:
         logger.exception("Could not atomically create distributor orders")
         raise HTTPException(503, "Order could not be confirmed; retry.") from error
@@ -4820,11 +4969,7 @@ async def _commit_consignment_checkout(body, user, owner_id, orders, stock_lines
             for order in orders:
                 if order["supplier_id"] == sid:
                     order["payment_due_days"] = terms.get("payment_due_days", 14)
-        await deduct_inventory(
-            stock_lines, sale_source="app", reference=orders[0]["checkout_id"],
-            out_of_stock_detail="მარაგი შეიცვალა. განაახლეთ კალათა და სცადეთ ხელახლა.",
-            session=session,
-        )
+        await reserve_order_inventory(stock_lines, session)
         notifications = []
         for order in orders:
             await db.orders.insert_one(dict(order), session=session)
@@ -4963,6 +5108,8 @@ async def create_order(
             )
             for sid in sorted(supplier_ids)
         ]
+        for order in consignment_orders:
+            order["inventory_state"] = "reserved"
         response, notifications = await _commit_consignment_checkout(
             body, user, owner_id, consignment_orders, stock_lines, idempotency_key,
         )
@@ -4972,15 +5119,9 @@ async def create_order(
             for order in consignment_orders:
                 schedule_whatsapp_alert(order, user, suppliers_by_id[order["supplier_id"]])
         return response
-    reserved = await deduct_inventory(
-        stock_lines,
-        sale_source="app", reference=checkout_id,
-        out_of_stock_detail="Regional warehouse stock changed. Refresh availability and try again.",
-    )
     created = []
     orders = []
-    try:
-      for sid in supplier_ids:
+    for sid in supplier_ids:
         items = [i for i in canonical_items if i.supplier_id == sid]
         total_decimal = moneylib.total_sum(moneylib.dec(i.unit_price) * i.quantity for i in items)
         total = moneylib.as_json(total_decimal)
@@ -4994,6 +5135,7 @@ async def create_order(
         transfer_reference = await _next_payment_reference() if bank_transfer else ""
         order = {
             "id": oid, "order_no": "ORD-" + oid[:8].upper(), "source": "app", "checkout_id": checkout_id,
+            "inventory_state": "reserved",
             "retailer_id": owner_id, "retailer_name": user["business_name"],
             "retailer_tax_id": user.get("identification_number", ""),
             "retailer_establishment": user.get("establishment_type", ""),
@@ -5020,30 +5162,25 @@ async def create_order(
             "created_at": now_iso(), "updated_at": now_iso(),
         }
         orders.append((order, supplier))
-      await _insert_orders_with_suspension_guard([order for order, _ in orders])
-      for order, supplier in orders:
+    notices = []
+    for order, supplier in orders:
         sid = order["supplier_id"]
         oid = order["id"]
         total = order["total"]
-        schedule_whatsapp_alert(order, user, supplier)
         if bank_transfer:
-            await notify(
-                sid,
-                f"მოგივიდა ინვოისით შეკვეთა №{order['order_no']} — {user['business_name']}, ჯამი: ₾{total:.2f}. "
-                f"დანიშნულების კოდი: {transfer_reference}.",
-                "order", order_id=oid,
-            )
+            text = (f"მოგივიდა ინვოისით შეკვეთა №{order['order_no']} — {user['business_name']}, ჯამი: ₾{total:.2f}. "
+                    f"დანიშნულების კოდი: {order['payment_reference']}.")
         else:
-            await notify(
-                sid, f"მოგივიდა ახალი შეკვეთა! №{order['order_no']} — {user['business_name']}, ჯამი: ₾{total:.2f}.",
-                "order", order_id=oid,
-            )
+            text = f"მოგივიდა ახალი შეკვეთა! №{order['order_no']} — {user['business_name']}, ჯამი: ₾{total:.2f}."
+        notices.append({"supplier_id": sid, "order_id": oid, "text": text})
+    notifications = await _insert_orders_with_suspension_guard(
+        [order for order, _ in orders], stock_lines=stock_lines, notifications=notices,
+    )
+    for notification in notifications:
+        web_push.schedule(db, notification)
+    for order, supplier in orders:
+        schedule_whatsapp_alert(order, user, supplier)
         created.append(hide_commission_from_store(clean(order)))
-    except Exception:
-        await restore_inventory(reserved)
-        await db.orders.delete_many({"checkout_id": checkout_id})
-        await db.payouts.delete_many({"checkout_id": checkout_id})
-        raise
     return {"checkout_id": checkout_id, "orders": created, "paid": False, "charged": 0}
 
 
@@ -5192,6 +5329,23 @@ async def _apply_bank_payment_result(payment: dict, provider_payment: dict) -> s
             )
     elif not is_invoice_payment:
         for order in orders:
+            if order.get("inventory_state") == "reserved":
+                async def release_failed_order(session):
+                    result = await db.orders.update_one(
+                        {"id": order["id"], "inventory_state": "reserved"},
+                        {"$set": {"status": "Cancelled", "payment_status": final_status,
+                                  "updated_at": now_iso(), "stock_released": True,
+                                  "inventory_state": "released"},
+                         "$push": {"timeline": {"status": "Cancelled", "at": now_iso()}}},
+                        session=session,
+                    )
+                    if result.modified_count:
+                        await finish_order_inventory(order, False, session)
+                async with await client.start_session() as session:
+                    await session.with_transaction(release_failed_order)
+                continue
+            if "inventory_state" in order:
+                continue
             released = await db.orders.update_one(
                 {"id": order["id"], "stock_released": {"$ne": True}}, {"$set": {
                 "status": "Cancelled", "payment_status": final_status, "updated_at": now_iso(),
@@ -5432,6 +5586,7 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
         order_documents.append({
             "_id": f"checkout:{order_uuid}", "id": order_uuid,
             "order_no": "ORD-" + order_uuid[:8].upper(), "source": "app",
+            "inventory_state": "reserved",
             "retailer_id": owner_id,             "retailer_name": store_owner.get("business_name", user["business_name"]),
             "retailer_tax_id": store_owner.get("identification_number", ""),
             "retailer_establishment": store_owner.get("establishment_type", ""),
@@ -5457,24 +5612,18 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
     amount = moneylib.as_json(moneylib.total_sum(order.get("total") for order in order_documents))
     return_url = f"{frontend_url}/orders?payment_id={payment_id}&payment_gateway={gateway}"
 
-    reserved_items = await deduct_inventory(
-        [{"supplier_id": item.supplier_id, "product_id": item.product_id,
-          "warehouse_id": order_warehouses[item.supplier_id], "quantity": item.quantity}
-         for item in body.items],
-        sale_source="app",
-        out_of_stock_detail="Stock changed while starting checkout. Please review your cart.",
-    )
+    reserved_items = [
+        {"supplier_id": item.supplier_id, "product_id": item.product_id,
+         "warehouse_id": order_warehouses[item.supplier_id], "quantity": item.quantity}
+        for item in body.items
+    ]
 
     reconciliation = {
         "_id": payment_id,
         **_checkout_reconciliation_identity(gateway, owner_id, amount, order_documents, reserved_items),
         "status": "awaiting_bank_confirmation", "orders_state": "stored", "created_at": now_iso(),
     }
-    try:
-        await _insert_orders_with_suspension_guard(order_documents, reconciliation)
-    except Exception:
-        await restore_inventory(reserved_items)
-        raise
+    await _insert_orders_with_suspension_guard(order_documents, reconciliation, reserved_items)
 
     try:
         if gateway == "tbc":
@@ -5528,12 +5677,15 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
             503, f"Bank payment status is unknown; stock is reserved pending verification. Reference: {payment_id}",
         ) from error
     except (httpx.HTTPError, TBCGatewayError, BOGGatewayError, KeyError, StopIteration) as error:
-        for reserved in reserved_items:
-            await release_product_stock(
-                reserved["supplier_id"], reserved["product_id"],
-                reserved["warehouse_id"], reserved["quantity"],
-            )
-        await db.orders.delete_many({f"{gateway}_payment_id": payment_id})
+        async def cancel_checkout(session):
+            for order in order_documents:
+                claimed = await db.orders.delete_one(
+                    {"id": order["id"], "inventory_state": "reserved"}, session=session,
+                )
+                if claimed.deleted_count:
+                    await finish_order_inventory(order, False, session)
+        async with await client.start_session() as session:
+            await session.with_transaction(cancel_checkout)
         await db.bank_payments.delete_one({"id": payment_id})
         await db.checkout_reconciliations.update_one(
             {"_id": payment_id, "status": "awaiting_bank_confirmation"},
@@ -7334,6 +7486,15 @@ async def reorder_preview(oid: str, user: dict = Depends(require_role("retailer"
     retailer_id = store_owner_id(user)
     priced_products = await _apply_partner_pricing(list(products.values()), retailer_id) if products else []
     products = {product["id"]: product for product in priced_products}
+    routing_address = await _store_routing_address(user, order.get("branch_id"), order.get("delivery_address") or "")
+    warehouse_by_supplier = {}
+    for product in products.values():
+        supplier_id = product.get("supplier_id")
+        if supplier_id not in warehouse_by_supplier:
+            warehouse_by_supplier[supplier_id] = await _warehouse_for_supplier_location(supplier_id, routing_address)
+        product["stock"] = await available_product_stock(
+            supplier_id, product["id"], warehouse_by_supplier[supplier_id], product.get("stock"),
+        )
     available, skipped = [], []
     for item in order.get("items", []):
         p = products.get(item.get("product_id"))
@@ -7859,20 +8020,27 @@ async def sync_inventory(
             key = {"supplier_id": owner_id, "product_id": product["id"], "warehouse_id": selected_warehouse_id}
             current_doc = await inventory.find_one(key, {"_id": 0, "stock": 1})
             current = int(current_doc.get("stock", 0) or 0) if current_doc else int(product.get("stock", 0) or 0)
-            new_stock = line.quantity if body.mode == "set" else current + line.quantity
-            await inventory.update_one(
-                key,
-                {"$set": {"stock": new_stock, "updated_at": now_iso()},
-                 "$setOnInsert": {"id": str(uuid.uuid4()), **key}},
-                upsert=True,
-            )
         else:
             current = int(product.get("stock", 0) or 0)
-            new_stock = line.quantity if body.mode == "set" else current + line.quantity
-            await db.products.update_one(
-                {"id": product["id"], "supplier_id": owner_id},
-                {"$set": {"stock": new_stock, "updated_at": now_iso()}},
+        inventory_warehouse = selected_warehouse_id if use_warehouse else None
+        if body.mode == "set":
+            new_stock = line.quantity
+            await set_physical_stock(owner_id, product["id"], inventory_warehouse, new_stock)
+        else:
+            collection, key = _inventory_target(owner_id, product["id"], inventory_warehouse)
+            if use_warehouse:
+                await collection.update_one(
+                    key, {"$setOnInsert": {"id": str(uuid.uuid4()), **key, "stock": current}},
+                    upsert=True,
+                )
+            result = await collection.find_one_and_update(
+                key, {"$inc": {"stock": line.quantity}, "$set": {"updated_at": now_iso()}},
+                return_document=ReturnDocument.AFTER,
             )
+            if not result:
+                raise HTTPException(409, "Inventory record could not be updated.")
+            new_stock = int(result["stock"])
+            current = new_stock - line.quantity
         movements = getattr(db, "inventory_movements", None)
         if movements is not None:
             await movements.insert_one({
@@ -9221,10 +9389,40 @@ async def apply_order_status(order: dict, status: str, actor_is_retailer: bool =
         query["status"] = expected_status
     elif order.get("payment_method") == "consignment" and status != "Cancelled":
         query["status"] = {"$ne": "Cancelled"}
-    if enforce_supplier_access:
+    pending_states = {"Pending", "Pending Payment"}
+    finish_reservation = order.get("inventory_state") == "reserved" and status not in pending_states
+    legacy_release = (
+        status == "Cancelled" and order.get("status") in pending_states
+        and "inventory_state" not in order and not is_external_order(order)
+        and not order.get("stock_released")
+    )
+    if finish_reservation or legacy_release:
+        query["status"] = order["status"]
+        if finish_reservation:
+            query["inventory_state"] = "reserved"
+            set_fields["inventory_state"] = "released" if status == "Cancelled" else "consumed"
+        else:
+            query["inventory_state"] = {"$exists": False}
+            query["stock_released"] = {"$ne": True}
+            set_fields["stock_released"] = True
+    if enforce_supplier_access or finish_reservation or legacy_release:
         async def commit(session):
-            await _guard_supplier_order_writes([order["supplier_id"]], session)
-            return await db.orders.update_one(query, {"$set": set_fields}, session=session)
+            if enforce_supplier_access:
+                await _guard_supplier_order_writes([order["supplier_id"]], session)
+            result = await db.orders.update_one(query, {"$set": set_fields}, session=session)
+            if result.modified_count == 1 and finish_reservation:
+                await finish_order_inventory(order, status != "Cancelled", session)
+            elif result.modified_count == 1 and legacy_release:
+                for item in order.get("items", []):
+                    collection, key = _inventory_target(
+                        order["supplier_id"], item["product_id"], order.get("warehouse_id"),
+                    )
+                    restored = await collection.update_one(
+                        key, {"$inc": {"stock": int(item["quantity"])}}, session=session,
+                    )
+                    if restored.matched_count != 1:
+                        raise HTTPException(409, "Order inventory record was not found; contact support.")
+            return result
 
         try:
             async with await client.start_session() as session:
@@ -9311,11 +9509,13 @@ async def update_order_status(oid: str, body: StatusUpdate, user: dict = Depends
         raise HTTPException(403, "Not allowed")
     if order.get("payment_method") in {"tbc", "bog"} and order.get("payment_status") != "Succeeded":
         raise HTTPException(409, "Order actions are unavailable until the bank confirms payment.")
-    await apply_order_status(
+    changed = await apply_order_status(
         order, status, user["role"] == "retailer", (body.reason or "").strip() or None, rejected,
         enforce_supplier_access=(user["role"] == "supplier" and status != "Cancelled")
         or (user["role"] == "admin" and status == "Processing"),
     )
+    if not changed:
+        raise HTTPException(409, "Order changed concurrently. Refresh and retry.")
     if user["role"] == "admin":
         for owner_id in {order.get("supplier_id"), order.get("retailer_id")} - {None, ""}:
             await record_account_activity(owner_id, "admin_order_status_changed", user["id"], oid)
@@ -9431,12 +9631,15 @@ async def bulk_update_order_status(body: BulkStatusIn, user: dict = Depends(requ
         elif order.get("payment_method") in {"tbc", "bog"} and order.get("payment_status") != "Succeeded":
             skipped.append({"id": order_id, "reason": "Bank payment not confirmed"})
         else:
-            await apply_order_status(
+            changed = await apply_order_status(
                 order, STATUS_BY_LIFECYCLE[requested], False,
                 (body.reason or "").strip() or None, requested == "REJECTED",
                 enforce_supplier_access=requested != "REJECTED",
             )
-            updated.append(order_id)
+            if changed:
+                updated.append(order_id)
+            else:
+                skipped.append({"id": order_id, "reason": "Order changed concurrently"})
     return {"updated": updated, "skipped": skipped}
 
 
@@ -9510,16 +9713,6 @@ async def create_return_request(body: ReturnRequestIn, user: dict = Depends(requ
     if len(matching_items) != 1:
         raise HTTPException(404, "Product line not found or duplicated on this order.")
     item = matching_items[0]
-    previous_returns = await db.product_returns.find({
-        "order_id": body.order_id, "product_id": body.product_id,
-        "status": {"$in": ["PENDING", "APPROVING", "APPROVED"]},
-    }, {"_id": 0, "quantity": 1}).to_list(1000)
-    already_requested = sum(int(return_request.get("quantity", 0)) for return_request in previous_returns)
-    returned_quantity = int(item.get("returned_quantity", 0) or 0)
-    remaining = int(item.get("quantity", 0) or 0) - max(already_requested, returned_quantity)
-    if body.quantity > remaining:
-        raise HTTPException(409, {"message": "Return quantity exceeds the remaining order quantity.", "remaining": max(0, remaining)})
-
     request_id = str(uuid.uuid4())
     created_at = now_iso()
     record = {
@@ -9532,7 +9725,37 @@ async def create_return_request(body: ReturnRequestIn, user: dict = Depends(requ
         "warehouse_id": order.get("warehouse_id"), "branch_id": order.get("branch_id"),
         "created_by": user["id"], "created_at": created_at, "updated_at": created_at,
     }
-    await db.product_returns.insert_one(record)
+    async def create(session):
+        locked = await db.orders.find_one_and_update(
+            {"id": body.order_id, "retailer_id": store_owner_id(user), "status": "Delivered"},
+            {"$inc": {"return_revision": 1}}, return_document=ReturnDocument.AFTER, session=session,
+        )
+        if not locked:
+            raise HTTPException(409, "Order changed. Refresh and retry.")
+        lines = [line for line in locked.get("items", []) if line.get("product_id") == body.product_id]
+        if len(lines) != 1:
+            raise HTTPException(409, "Order product changed. Refresh and retry.")
+        previous_returns = await db.product_returns.find({
+            "order_id": body.order_id, "product_id": body.product_id,
+            "status": {"$in": ["PENDING", "APPROVING", "APPROVED"]},
+        }, {"_id": 0, "quantity": 1, "status": 1}, session=session).to_list(None)
+        approved = sum(int(row.get("quantity", 0)) for row in previous_returns if row["status"] == "APPROVED")
+        pending = sum(int(row.get("quantity", 0)) for row in previous_returns if row["status"] != "APPROVED")
+        remaining = int(lines[0].get("quantity", 0) or 0) - max(
+            approved, int(lines[0].get("returned_quantity", 0) or 0),
+        ) - pending
+        if body.quantity > remaining:
+            raise HTTPException(409, {
+                "message": "Return quantity exceeds the remaining order quantity.", "remaining": max(0, remaining),
+            })
+        await db.product_returns.insert_one(dict(record), session=session)
+
+    try:
+        async with await client.start_session() as session:
+            await session.with_transaction(create)
+    except PyMongoError as error:
+        logger.exception("Could not create return request for order %s", body.order_id)
+        raise HTTPException(503, "Return request could not be confirmed; retry.") from error
     await log_financial_event(
         "product_return_requested", user, "product_return", request_id,
         after={"order_id": order["id"], "product_id": body.product_id,
@@ -9576,19 +9799,20 @@ async def list_supplier_returns(
     return await db.product_returns.find(query, {"_id": 0}).sort("created_at", -1).to_list(2000)
 
 
-async def _apply_supplier_return_restock(return_request: dict) -> None:
-    await InventorySyncAdapter(db).restock_distributor(return_request)
+async def _apply_supplier_return_restock(return_request: dict, session=None) -> None:
+    await InventorySyncAdapter(db).restock_distributor(return_request, session=session)
 
 
-async def _apply_return_inventory(return_request: dict) -> None:
+async def _apply_return_inventory(return_request: dict, session=None) -> None:
     return_id = return_request["id"]
     quantity = int(return_request["quantity"])
     order_id = return_request["order_id"]
     product_id = return_request["product_id"]
 
-    await _apply_supplier_return_restock(return_request)
+    options = {"session": session} if session is not None else {}
+    await _apply_supplier_return_restock(return_request, session=session)
 
-    order = await db.orders.find_one({"id": order_id}, {"_id": 0, "items": 1})
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0, "items": 1}, **options)
     item = next((line for line in (order or {}).get("items", []) if line.get("product_id") == product_id), None)
     if not item:
         raise HTTPException(409, "Store inventory could not be adjusted for this return.")
@@ -9600,16 +9824,17 @@ async def _apply_return_inventory(return_request: dict) -> None:
         order_result = await db.orders.update_one(
             {"id": order_id, "items": order["items"]},
             {"$set": {"items": updated_items, "updated_at": now_iso()}},
+            **options,
         )
         if not order_result.modified_count:
-            order = await db.orders.find_one({"id": order_id}, {"_id": 0, "items": 1})
+            order = await db.orders.find_one({"id": order_id}, {"_id": 0, "items": 1}, **options)
             item = next((line for line in (order or {}).get("items", []) if line.get("product_id") == product_id), None)
             if not item or return_id not in item.get("return_ids", []):
                 raise HTTPException(409, "Store inventory could not be adjusted for this return.")
 
     adapter = InventorySyncAdapter(db)
-    store_tracked = await adapter.reduce_store_on_hand(return_request)
-    await adapter.record_movements(return_request, store_tracked)
+    store_tracked = await adapter.reduce_store_on_hand(return_request, session=session)
+    await adapter.record_movements(return_request, store_tracked, session=session)
 
 
 async def _apply_return_commission_credit(return_request: dict) -> Optional[dict]:
@@ -9686,9 +9911,9 @@ async def decide_return_request(
         if result.modified_count != 1:
             raise HTTPException(409, "Return request is no longer pending.")
     else:
-        if return_request.get("status") == "APPROVED":
+        if return_request.get("status") == "APPROVED" and not return_request.get("commission_update_pending"):
             raise HTTPException(409, "Return request has already been approved.")
-        if return_request.get("status") not in {"PENDING", "APPROVING"}:
+        if return_request.get("status") not in {"PENDING", "APPROVING", "APPROVED"}:
             raise HTTPException(409, "Only pending return requests can be approved.")
         if return_request.get("status") == "PENDING":
             claim = await db.product_returns.update_one(
@@ -9699,20 +9924,31 @@ async def decide_return_request(
             if claim.modified_count != 1:
                 raise HTTPException(409, "Return request changed. Refresh and retry.")
         try:
-            await _apply_return_inventory(return_request)
+            if return_request.get("status") != "APPROVED":
+                async def approve(session):
+                    current = await db.product_returns.find_one({**query, "status": "APPROVING"}, session=session)
+                    if not current:
+                        raise HTTPException(409, "Return request changed. Refresh and retry.")
+                    await _apply_return_inventory(current, session=session)
+                    result = await db.product_returns.update_one(
+                        {**query, "status": "APPROVING"},
+                        {"$set": {"status": "APPROVED", "decision_comment": body.comment.strip(),
+                                  "decided_by": user["id"], "decided_at": now_iso(), "updated_at": now_iso(),
+                                  "commission_update_pending": True}},
+                        session=session,
+                    )
+                    if result.modified_count != 1:
+                        raise HTTPException(409, "Return request changed. Refresh and retry.")
+
+                async with await client.start_session() as session:
+                    await session.with_transaction(approve)
             await _apply_return_commission_credit(return_request)
+            await db.product_returns.update_one(query, {"$set": {"commission_update_pending": False}})
         except HTTPException:
             raise
         except Exception as error:
             logger.exception("Return inventory application failed: %s", return_id)
             raise HTTPException(503, "Return inventory update failed; retry approval after the inventory service recovers.") from error
-        result = await db.product_returns.update_one(
-            {**query, "status": "APPROVING"},
-            {"$set": {"status": "APPROVED", "decision_comment": body.comment.strip(),
-                      "decided_by": user["id"], "decided_at": now_iso(), "updated_at": now_iso()}},
-        )
-        if result.modified_count != 1:
-            raise HTTPException(409, "Return inventory was applied; request finalization needs retry.")
 
     updated = await db.product_returns.find_one(query, {"_id": 0})
     await log_financial_event(
@@ -14755,7 +14991,13 @@ async def upload_excel(
                     update_doc["$inc"] = {"stock": int(product_data.pop("stock"))}
                 if product_data:
                     update_doc["$set"] = product_data
-                operations.append(UpdateOne({"id": match["id"], "supplier_id": owner_id}, update_doc))
+                product_filter = {"id": match["id"], "supplier_id": owner_id}
+                if not selected_warehouse_id and not add_stock and "stock" in product_data:
+                    product_filter["$or"] = [
+                        {"reserved_stock": {"$exists": False}},
+                        {"reserved_stock": {"$lte": int(product_data["stock"])}},
+                    ]
+                operations.append(UpdateOne(product_filter, update_doc))
                 product_id = match["id"]
                 update_count += 1
             else:
@@ -14796,21 +15038,21 @@ async def upload_excel(
 
         async with await client.start_session() as session:
             async with session.start_transaction():
-                await db.products.bulk_write(operations, ordered=True, session=session)
+                result = await db.products.bulk_write(operations, ordered=True, session=session)
+                if result.matched_count != update_count:
+                    raise HTTPException(409, "Physical stock cannot be lower than reserved stock.")
                 for product_id, stock_amount, is_existing in stock_updates:
                     stock_filter = {"supplier_id": owner_id, "product_id": product_id,
                                     "warehouse_id": selected_warehouse_id}
-                    stock_change = (
-                        {"$inc": {"stock": stock_amount}} if add_stock and is_existing
-                        else {"$set": {"stock": stock_amount}}
-                    )
-                    await db.warehouse_inventory.update_one(
-                        stock_filter,
-                        {**stock_change, "$set": {**stock_change.get("$set", {}), "updated_at": now_iso()},
-                         "$setOnInsert": {"id": str(uuid.uuid4()), "supplier_id": owner_id,
-                                          "product_id": product_id, "warehouse_id": selected_warehouse_id}},
-                        upsert=True, session=session,
-                    )
+                    if add_stock and is_existing:
+                        await db.warehouse_inventory.update_one(
+                            stock_filter,
+                            {"$inc": {"stock": stock_amount}, "$set": {"updated_at": now_iso()},
+                             "$setOnInsert": {"id": str(uuid.uuid4()), **stock_filter}},
+                            upsert=True, session=session,
+                        )
+                    else:
+                        await set_physical_stock(owner_id, product_id, selected_warehouse_id, stock_amount, session)
                 for product_id, action in activity_events:
                     await record_account_activity(owner_id, action, user["id"], product_id, session=session)
 

@@ -252,7 +252,7 @@ const handleExcelUpload = async (e) => {
                   <td className="px-4 py-3 text-muted-foreground">{t(categoryKey(p.category))}</td>
                   <td className="px-4 py-3 font-semibold">₾{(p.price_per_unit ?? p.price ?? 0).toFixed(2)} <span className="text-xs font-normal text-muted-foreground">/ {p.unit || "ერთეული"}</span></td>
                   <td className="px-4 py-3 font-mono">{p.moq}</td>
-                  <td className="px-4 py-3"><Badge className={p.stock < 50 ? "bg-processing/15 text-processing" : "bg-delivered/15 text-delivered"}>{p.stock}</Badge></td>
+                  <td className="px-4 py-3"><Badge className={p.stock < 50 ? "bg-processing/15 text-processing" : "bg-delivered/15 text-delivered"}>{p.stock}</Badge>{p.reserved_stock > 0 && <p className="mt-1 text-xs text-muted-foreground">{t("inv.reserved")}: {p.reserved_stock} · {t("inv.available")}: {p.available_stock}</p>}</td>
                   <td className="px-4 py-3"><div className="flex justify-end gap-1">
                     <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEdit(p)} disabled={!canEditInventory} data-testid={`edit-product-${p.id}`}><Pencil className="h-4 w-4" /></Button>
                     {isSupplierOwner && <Button variant="ghost" size="icon" className="h-8 w-8 text-rose-500 hover:bg-rose-500/10" onClick={() => setDeleteId(p.id)} data-testid={`delete-product-${p.id}`}><Trash2 className="h-4 w-4" /></Button>}

@@ -80,7 +80,9 @@ def test_consignment_concurrent_checkout_real_mongodb(count, price, existing, ex
                           for order in orders)
             assert balance <= Decimal("100.00")
             assert len(orders) == expected + bool(Decimal(existing))
-            assert (await database.products.find_one({"id": "product"}))["stock"] == 100 - expected
+            stock = await database.products.find_one({"id": "product"})
+            assert stock["stock"] == 100
+            assert stock["reserved_stock"] == expected
             assert await database.consignment_checkouts.count_documents({}) == expected
         finally:
             pending_push = tuple(server.web_push._tasks)
@@ -154,7 +156,8 @@ def test_consignment_replay_payment_and_rollback_real_mongodb(monkeypatch):
                 order_id = next(response.json()["orders"][0]["id"] for response in attempts
                                 if response.status_code == 200)
                 assert await database.orders.count_documents({}) == 1
-                assert (await database.products.find_one({"id": "product"}))["stock"] == 9
+                stock = await database.products.find_one({"id": "product"})
+                assert stock["stock"] == 10 and stock["reserved_stock"] == 1
                 next_headers = {**store_headers, "Idempotency-Key": "another-checkout-key"}
                 assert (await http.post("/api/orders", json=body, headers=next_headers)).status_code == 409
                 payment_headers = {**supplier_headers, "Idempotency-Key": "first-payment-key"}

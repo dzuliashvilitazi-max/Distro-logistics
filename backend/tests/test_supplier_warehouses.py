@@ -272,13 +272,14 @@ def test_concurrent_reservations_cannot_oversell(monkeypatch):
     class Inventory:
         def __init__(self):
             self.stock = 5
+            self.reserved = 0
             self.lock = asyncio.Lock()
 
         async def update_one(self, query, update):
             async with self.lock:
                 await asyncio.sleep(0)
-                assert query["stock"] == {"$gte": 4}
-                if self.stock < query["stock"]["$gte"]:
+                assert query["$expr"]["$gte"][1] == 4
+                if self.stock - self.reserved < 4:
                     return type("Result", (), {"modified_count": 0})()
                 self.stock += update["$inc"]["stock"]
                 return type("Result", (), {"modified_count": 1})()

@@ -352,7 +352,7 @@ def test_delivered_orders_share_invoice_with_creation_time_rate_snapshots(split_
     assert asyncio.run(database.invoices.count_documents({"period": period})) == 2
 
 
-def test_failed_order_creation_restores_stock_and_removes_partial_orders(split_client, monkeypatch):
+def test_failed_order_creation_does_not_create_orders_or_deduct_stock(split_client, monkeypatch):
     client, database, state = split_client
     calls = {"n": 0}
     original = server.notify
@@ -368,7 +368,7 @@ def test_failed_order_creation_restores_stock_and_removes_partial_orders(split_c
         client.post("/api/orders", json=BODY)
     assert asyncio.run(database.orders.count_documents({})) == 0
     assert asyncio.run(database.payouts.count_documents({})) == 0
-    assert len(state["restored"]) == 2
+    assert not state["deducted"] and not state["restored"]
 
 
 @pytest.mark.parametrize("payment_method", ["online", "card"])
