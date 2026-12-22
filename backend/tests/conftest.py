@@ -71,3 +71,21 @@ def _no_real_image_uploads(monkeypatch):
     # backend/.env is loaded on import; tests must never upload to a real Cloudinary account.
     for name in ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def mock_guarded_order_insert(monkeypatch):
+    def install(database):
+        import server
+
+        async def insert(orders, reconciliation=None):
+            for supplier_id in {order["supplier_id"] for order in orders}:
+                supplier = await database.users.find_one({"id": supplier_id, "role": "supplier"})
+                if not supplier or supplier.get("status") == "suspended" or supplier.get("billing_frozen"):
+                    raise server.HTTPException(403, "Distributor ordering is temporarily suspended.")
+            await database.orders.insert_many([dict(order) for order in orders])
+            if reconciliation is not None:
+                await database.checkout_reconciliations.insert_one(dict(reconciliation))
+
+        monkeypatch.setattr(server, "_insert_orders_with_suspension_guard", insert)
+    return install

@@ -98,10 +98,12 @@ export default function AdminUserOverview() {
   return <div className="space-y-5" data-testid="admin-user-overview">
     <Link to="/admin/users" className="text-sm text-primary hover:underline">← მომხმარებლები</Link>
     <div className="flex flex-wrap items-center gap-3"><h1 className="text-2xl font-bold">{account.business_name || account.name}</h1><StatusBadge status={account.status || "active"} /></div>
+    {supplier && account.status === "suspended" && <p className="text-sm text-rose-500">შეჩერების წყარო: {account.suspension_source === "automatic" ? "ავტომატური" : "ადმინისტრატორი"} · მიზეზი: {text(account.status_reason)}</p>}
     <div className="flex flex-wrap gap-2">
       {account.status && account.status !== "active" && <Button disabled={saving} onClick={() => setStatus("active")}>გააქტიურება</Button>}
       {account.status === "pending" && <><Button disabled={saving} variant="outline" onClick={() => setStatus("rejected")}>უარყოფა</Button><Button disabled={saving} variant="outline" onClick={() => setStatus("pending_info")}>დამატებითი ინფორმაცია</Button></>}
       {(!account.status || account.status === "active") && <Button disabled={saving} variant="outline" onClick={() => setStatus("suspended")}>შეჩერება</Button>}
+      {supplier && account.status === "suspended" && account.suspension_source === "automatic" && <Button disabled={saving} variant="outline" onClick={() => setStatus("suspended")}>ხელით შეჩერება</Button>}
       {account.status !== "blocked" && <Button disabled={saving} variant="outline" onClick={() => setStatus("blocked")}>დაბლოკვა</Button>}
     </div>
     <Section title="რეგისტრაცია და იდენტიფიკაცია">
@@ -132,6 +134,10 @@ export default function AdminUserOverview() {
         <p>დასრულებული, არაინვოისირებული (სულ): <strong>{money(data.billing.unbilled_delivered)}</strong></p>
       </div>
       <p className="mt-3 text-sm">არჩეულ პერიოდში დასრულებული შეკვეთების საკომისიო: {money(data.summary.delivered_commission)}</p>
+      {(data.billing.overdue_invoices || []).length > 0 && <div className="mt-3 text-sm">
+        <p className="font-semibold">ვადაგადაცილებული ინვოისები</p>
+        <ul>{data.billing.overdue_invoices.map((invoice) => <li key={invoice.id}>{text(invoice.invoice_no || invoice.id)} · {text(invoice.due_date)} · {money(invoice.balance)}</li>)}</ul>
+      </div>}
       <Link to="/admin/financials" className="mt-3 inline-block text-sm text-primary hover:underline">საკომისიოს მართვა</Link>
     </Section>}
     {supplier && <Section title={`პროდუქტები (${data.product_count})`}>
@@ -159,7 +165,7 @@ export default function AdminUserOverview() {
       </form>
     </Section>
     <Section title="სტატუსის ისტორია">
-      <div className="space-y-2 text-sm">{[...(data.status_history || [])].reverse().map((entry, index) => <p key={`${entry.changed_at}-${index}`}>{text(entry.changed_at)} · {text(entry.previous_status)} → {text(entry.status)} · {text(entry.changed_by_name || entry.changed_by)} {entry.reason ? `· ${entry.reason}` : ""}</p>)}</div>
+      <div className="space-y-2 text-sm">{[...(data.status_history || [])].reverse().map((entry, index) => <p key={`${entry.changed_at}-${index}`}>{text(entry.changed_at)} · {text(entry.previous_status)} → {text(entry.status)} · {entry.source === "automatic" ? "ავტომატური" : "ადმინისტრატორი"} · {text(entry.changed_by_name || entry.changed_by)} {entry.reason ? `· ${entry.reason}` : ""}</p>)}</div>
     </Section>
     <Section title="ანგარიშის აქტივობა">
       <div className="space-y-2 text-sm">{data.activity.map((entry) => <p key={entry.id}>{text(entry.created_at)} · {text(entry.action)} · {text(entry.actor_id)}{entry.entity_id ? ` · ${entry.entity_id}` : ""}</p>)}</div>

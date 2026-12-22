@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime
 
 import pytest
+import httpx
 from fastapi.testclient import TestClient
 from mongomock_motor import AsyncMongoMockClient
 
@@ -26,7 +27,7 @@ BODY = {
 
 
 @pytest.fixture
-def split_client(monkeypatch):
+def split_client(monkeypatch, mock_guarded_order_insert):
     database = AsyncMongoMockClient()["split_checkout_test"]
 
     async def seed():
@@ -50,6 +51,7 @@ def split_client(monkeypatch):
         state["restored"].extend(lines)
 
     monkeypatch.setattr(server, "db", database)
+    mock_guarded_order_insert(database)
     monkeypatch.setattr(server, "get_settings", lambda: asyncio.sleep(0, result={"fee_type": "percent", "fee_value": 3, "fee_payer": "supplier"}))
     monkeypatch.setattr(server, "resolve_store_branch", lambda *_a: asyncio.sleep(0, result="branch-1"))
     monkeypatch.setattr(server, "_store_branch_delivery_location", lambda *_a: asyncio.sleep(0, result=("Store address", {"lat": 1, "lng": 1}, None)))
@@ -180,6 +182,51 @@ def test_bank_checkout_checks_minimum_before_starting_payment(split_client, monk
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["code"] == "MINIMUM_ORDER_NOT_MET"
     assert asyncio.run(database.orders.count_documents({})) == 0
+
+
+def test_bank_checkout_reserves_order_before_suspension(split_client, monkeypatch):
+    client, database, _state = split_client
+    monkeypatch.setenv("APP_BASE_URL", "https://example.test")
+    monkeypatch.setattr(server, "gateway_credentials", lambda *_args: {})
+    monkeypatch.setattr(server, "validate_tbc_configuration", lambda: None)
+
+    async def create_payment(*_args):
+        assert await database.orders.count_documents({"supplier_id": "d1"}) == 1
+        assert await database.checkout_reconciliations.count_documents({
+            "status": "awaiting_bank_confirmation",
+        }) == 1
+        await database.users.update_one({"id": "d1"}, {"$set": {"status": "suspended"}})
+        return "provider-id", {
+            "status": "Created", "links": [{"rel": "approval_url", "uri": "https://example.test/checkout"}],
+        }
+
+    monkeypatch.setattr(server, "create_tbc_payment", create_payment)
+    response = client.post("/api/payments/tbc/checkout", json={**BODY, "payment_method": "tbc"})
+    assert response.status_code == 200
+    assert asyncio.run(database.orders.count_documents({"supplier_id": "d1"})) == 1
+    assert asyncio.run(database.bank_payments.count_documents({})) == 1
+    assert asyncio.run(database.checkout_reconciliations.count_documents({"status": "bank_checkout_created"})) == 1
+
+
+def test_bank_checkout_timeout_preserves_one_reconcilable_order_per_supplier(split_client, monkeypatch):
+    client, database, state = split_client
+    monkeypatch.setenv("APP_BASE_URL", "https://example.test")
+    monkeypatch.setattr(server, "gateway_credentials", lambda *_args: {})
+    monkeypatch.setattr(server, "validate_tbc_configuration", lambda: None)
+
+    async def timeout(*_args):
+        raise httpx.TimeoutException("provider timeout")
+
+    monkeypatch.setattr(server, "create_tbc_payment", timeout)
+    response = client.post("/api/payments/tbc/checkout", json={**BODY, "payment_method": "tbc"})
+    assert response.status_code == 503
+    orders = asyncio.run(database.orders.find({}).to_list(None))
+    assert len(orders) == 2
+    assert all(order["checkout_verification_required"] is True for order in orders)
+    reconciliation = asyncio.run(database.checkout_reconciliations.find_one({}))
+    assert reconciliation["status"] == "awaiting_bank_confirmation"
+    assert set(reconciliation["order_ids"]) == {order["id"] for order in orders}
+    assert not state["restored"]
 
 
 @pytest.mark.parametrize("method", ["cash", "bank_transfer", "consignment", "tbc", "bog"])

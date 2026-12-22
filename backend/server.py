@@ -216,10 +216,20 @@ async def record_account_activity(target_id: str, action: str, actor_id: str,
         raise HTTPException(503, "The action may have succeeded, but its activity record failed; contact support.") from error
 
 
+def suspended_supplier_owner(user: dict) -> bool:
+    return (
+        user.get("role") == "supplier"
+        and user.get("status") == "suspended"
+        and user.get("supplier_id") in (None, "", user.get("id"))
+    )
+
+
 async def ensure_account_access(user: dict) -> None:
     if user.get("role") not in ("admin", "supplier", "retailer"):
         return
-    if user.get("status", "active") != "active" or user.get("active") is False:
+    if not suspended_supplier_owner(user) and (
+        user.get("status", "active") != "active" or user.get("active") is False
+    ):
         raise HTTPException(403, "Your account is not active. Administrative approval or activation is required.")
     if user.get("role") not in ("supplier", "retailer"):
         return
@@ -228,7 +238,10 @@ async def ensure_account_access(user: dict) -> None:
         owner = await db.users.find_one(
             {"id": owner_id, "role": user["role"]}, {"_id": 0, "id": 1, "status": 1, "active": 1}
         )
-        if owner is None or owner.get("status", "active") != "active" or owner.get("active") is False:
+        if owner is None or (
+            not suspended_supplier_owner({**owner, "role": user["role"]})
+            and (owner.get("status", "active") != "active" or owner.get("active") is False)
+        ):
             raise HTTPException(403, "The business account is not active.")
 
 
@@ -279,7 +292,7 @@ async def get_current_user(request: Request, cred: Optional[HTTPAuthorizationCre
     if user.get("role") == "retailer" and user.get("active") is False:
         raise HTTPException(403, "Store staff account is inactive.")
     if user.get("role") == "supplier":
-        if user.get("active") is False:
+        if user.get("active") is False and not suspended_supplier_owner(user):
             raise HTTPException(403, "Distributor staff account is inactive.")
         user.setdefault("supplier_access_role", "branch_manager" if user.get("supplier_id") else "global_admin")
         if user["supplier_access_role"] == "branch_manager" and not user.get("assigned_branch_id"):
@@ -1872,7 +1885,7 @@ async def verify_otp(body: VerifyOtpIn):
         for a in await db.users.find({"role": "admin"}).to_list(10):
             account_type = "მომწოდებელი" if user["role"] == "supplier" else "ბიზნეს ობიექტი"
             await notify(a["id"], f"დასადასტურებლად ახალი {account_type} დარეგისტრირდა: „{user['business_name']}“", "approval")
-    if user.get("status", "active") != "active":
+    if user.get("status", "active") != "active" and not suspended_supplier_owner(user):
         return {
             "approval_pending": True,
             "message": (
@@ -1960,7 +1973,9 @@ async def login(body: LoginIn, request: Request):
         if not await issue_otp(user["email"], user.get("name", "")):
             raise HTTPException(503, "Verification email could not be sent. Please try again later.")
         raise HTTPException(403, "EMAIL_NOT_VERIFIED")
-    if user.get("role") in ("supplier", "retailer") and user.get("status", "active") != "active":
+    if (user.get("role") in ("supplier", "retailer")
+            and user.get("status", "active") != "active"
+            and not suspended_supplier_owner(user)):
         await record_account_activity(user["id"], "login_denied_inactive", user["id"])
         status = user.get("status", "pending")
         if status == "rejected":
@@ -1973,7 +1988,7 @@ async def login(body: LoginIn, request: Request):
     await ensure_account_access(user)
     if user.get("role") == "retailer" and user.get("active") is False:
         raise HTTPException(403, "Store staff account is inactive.")
-    if user.get("role") == "supplier" and user.get("active") is False:
+    if user.get("role") == "supplier" and user.get("active") is False and not suspended_supplier_owner(user):
         raise HTTPException(403, "Distributor staff account is inactive.")
     if user.get("must_change_password"):
         raise HTTPException(403, {"code": "PASSWORD_RESET_REQUIRED", "email": user["email"]})
@@ -2458,6 +2473,14 @@ async def me(user: dict = Depends(get_current_user)):
         if group not in ("RETAIL", "SERVICE"):
             group = _entity_group_for_type(await _entity_type_for_user(user))
         user = {**user, "entityGroup": group, "is_retail": group == "RETAIL"}
+    elif user.get("role") == "supplier":
+        owner_id = supplier_owner_id(user)
+        owner = user if owner_id == user.get("id") else await db.users.find_one(
+            {"id": owner_id, "role": "supplier"}, {"_id": 0, "status": 1},
+        )
+        if not owner:
+            raise HTTPException(403, "The business account is not active.")
+        user = {**user, "supplier_account_status": owner.get("status", "active")}
     return {k: v for k, v in user.items() if k not in ADMIN_ONLY_USER_FIELDS | {"payment_cards", "card_token"}}
 
 
@@ -3128,9 +3151,17 @@ async def _apply_partner_pricing(products: List[dict], store_id: str) -> List[di
         }, {"_id": 0, "distributor_id": 1, "product_id": 1, "offer_price": 1,
             "created_at": 1, "expiresAt": 1}).to_list(5000)
         offers = {(offer["distributor_id"], offer["product_id"]): offer for offer in active_offers}
+    supplier_ids = list({product.get("supplier_id") for product in products if product.get("supplier_id")})
+    suspended = {
+        row["id"] for row in await db.users.find(
+            {"id": {"$in": supplier_ids}, "role": "supplier", "status": "suspended"},
+            {"_id": 0, "id": 1},
+        ).to_list(len(supplier_ids))
+    }
     promos = await _active_promotions(list(approved))
     for product in products:
         distributor_id = product.get("supplier_id")
+        product["supplier_suspended"] = distributor_id in suspended
         if distributor_id not in approved:
             public_price = moneylib.as_json(moneylib.q(product.get("price_per_unit") or 0))
             product["base_price"] = public_price
@@ -3189,8 +3220,8 @@ async def _apply_partner_pricing(products: List[dict], store_id: str) -> List[di
         product["price"] = moneylib.as_json(price)
         product["price_per_unit"] = moneylib.as_json(price)
         block = order_blocks.get(distributor_id)
-        product["isLocked"] = bool(block)
-        product["can_order"] = not bool(block)
+        product["isLocked"] = bool(block) or product["supplier_suspended"]
+        product["can_order"] = not product["isLocked"]
         product["connection_status"] = "APPROVED"
         if offer:
             product["active_offer_applied"] = store_offer_applied
@@ -3208,6 +3239,16 @@ async def require_approved_distributor_connections(store_id: str, distributor_id
     required = {distributor_id for distributor_id in distributor_ids if distributor_id}
     if not required:
         return
+    suspended = await db.users.find(
+        {"id": {"$in": list(required)}, "role": "supplier", "status": "suspended"},
+        {"_id": 0, "id": 1},
+    ).to_list(len(required))
+    if suspended:
+        raise HTTPException(403, {
+            "code": "DISTRIBUTOR_SUSPENDED",
+            "message": "Ordering from this distributor is temporarily suspended.",
+            "distributor_ids": [row["id"] for row in suspended],
+        })
     rows = await db.store_distributor_connections.find(
         {"store_id": store_id, "distributor_id": {"$in": list(required)}, "status": "APPROVED"},
         {"_id": 0, "distributor_id": 1, "order_blocked": 1, "order_blocked_reason": 1,
@@ -4231,7 +4272,7 @@ async def list_my_connections(user: dict = Depends(require_role("retailer"))):
             {"id": {"$in": distributor_ids}},
             {"_id": 0, "id": 1, "name": 1, "business_name": 1, "city": 1, "logo_url": 1,
              "business_sectors": 1, "servedSectors": 1, "description": 1,
-             "minimum_order_enabled": 1, "minimum_order_amount": 1},
+             "minimum_order_enabled": 1, "minimum_order_amount": 1, "status": 1},
         ).to_list(2000)
     }
     terms_docs = await db.credit_terms.find(
@@ -4419,7 +4460,7 @@ async def list_distributors(category: Optional[str] = None, city: Optional[str] 
     suppliers = await db.users.find(
         {"id": {"$in": supplier_ids}, "role": "supplier"},
         {"_id": 0, "id": 1, "name": 1, "business_name": 1, "city": 1, "cities": 1, "logo_url": 1,
-         "business_sectors": 1, "servedSectors": 1},
+         "business_sectors": 1, "servedSectors": 1, "status": 1},
     ).to_list(1000)
 
     query = " ".join(str(search or "").split()).casefold()
@@ -4465,6 +4506,7 @@ async def list_distributors(category: Optional[str] = None, city: Optional[str] 
         distributor_cities = supplier_cities or ([supplier["city"]] if supplier.get("city") else [])
         distributors.append({
             "id": supplier["id"],
+            "status": supplier.get("status", "active"),
             "business_name": business_name,
             "logo_url": supplier.get("logo_url") or None,
             "logo": supplier.get("logo_url") or None,
@@ -4692,6 +4734,31 @@ def _consignment_replay(record, fingerprint):
     return record["response"]
 
 
+async def _guard_supplier_order_writes(supplier_ids, session):
+    for supplier_id in sorted(set(supplier_ids)):
+        result = await db.users.update_one({
+            "id": supplier_id, "role": "supplier", "status": {"$ne": "suspended"},
+            "billing_frozen": {"$ne": True},
+        }, {"$inc": {"suspension_revision": 1}}, session=session)
+        if result.matched_count != 1:
+            raise HTTPException(403, "Distributor ordering is temporarily suspended.")
+
+
+async def _insert_orders_with_suspension_guard(orders, reconciliation=None):
+    async def commit(session):
+        await _guard_supplier_order_writes((order["supplier_id"] for order in orders), session)
+        await db.orders.insert_many([dict(order) for order in orders], session=session)
+        if reconciliation is not None:
+            await db.checkout_reconciliations.insert_one(dict(reconciliation), session=session)
+
+    try:
+        async with await client.start_session() as session:
+            await session.with_transaction(commit)
+    except PyMongoError as error:
+        logger.exception("Could not atomically create distributor orders")
+        raise HTTPException(503, "Order could not be confirmed; retry.") from error
+
+
 async def _commit_consignment_checkout(body, user, owner_id, orders, stock_lines, key):
     record_id, fingerprint = _consignment_request_key(body, owner_id, user["id"], key)
     lock_ids = {
@@ -4708,6 +4775,7 @@ async def _commit_consignment_checkout(body, user, owner_id, orders, stock_lines
         await db.consignment_checkouts.insert_one(
             {"_id": record_id, "fingerprint": fingerprint, "created_at": now_iso()}, session=session,
         )
+        await _guard_supplier_order_writes((order["supplier_id"] for order in orders), session)
         for order in sorted(orders, key=lambda value: value["supplier_id"]):
             sid = order["supplier_id"]
             lock = await db.consignment_locks.update_one(
@@ -4910,6 +4978,7 @@ async def create_order(
         out_of_stock_detail="Regional warehouse stock changed. Refresh availability and try again.",
     )
     created = []
+    orders = []
     try:
       for sid in supplier_ids:
         items = [i for i in canonical_items if i.supplier_id == sid]
@@ -4950,7 +5019,12 @@ async def create_order(
             "timeline": [{"status": "Pending Payment" if bank_transfer else "Pending", "at": now_iso()}],
             "created_at": now_iso(), "updated_at": now_iso(),
         }
-        await db.orders.insert_one(dict(order))
+        orders.append((order, supplier))
+      await _insert_orders_with_suspension_guard([order for order, _ in orders])
+      for order, supplier in orders:
+        sid = order["supplier_id"]
+        oid = order["id"]
+        total = order["total"]
         schedule_whatsapp_alert(order, user, supplier)
         if bank_transfer:
             await notify(
@@ -5204,16 +5278,21 @@ async def _sync_bog_payment(payment: dict) -> str:
     return await _apply_bank_payment_result(payment, normalized_payment)
 
 
-async def _record_checkout_timeout(payment_id: str, gateway: str, retailer_id: str,
-                                   amount: float, orders: list, reserved_items: list) -> None:
+def _checkout_reconciliation_identity(gateway, retailer_id, amount, orders, reserved_items):
     pending_orders = [
         {**order, "checkout_verification_required": True} for order in orders
     ]
-    identity = {
+    return {
         "gateway": gateway, "retailer_id": retailer_id, "amount": amount,
         "currency": "GEL", "order_ids": [order["id"] for order in pending_orders],
         "orders": pending_orders, "reserved_items": reserved_items,
     }
+
+
+async def _record_checkout_timeout(payment_id: str, gateway: str, retailer_id: str,
+                                   amount: float, orders: list, reserved_items: list) -> None:
+    identity = _checkout_reconciliation_identity(gateway, retailer_id, amount, orders, reserved_items)
+    pending_orders = identity["orders"]
     try:
         await db.checkout_reconciliations.update_one(
             {"_id": payment_id},
@@ -5233,7 +5312,9 @@ async def _record_checkout_timeout(payment_id: str, gateway: str, retailer_id: s
         for order in pending_orders:
             await db.orders.update_one(
                 {"_id": f"checkout:{order['id']}"},
-                {"$setOnInsert": order},
+                {"$setOnInsert": {key: value for key, value in order.items()
+                                  if key != "checkout_verification_required"},
+                 "$set": {"checkout_verification_required": True}},
                 upsert=True,
             )
         result = await db.checkout_reconciliations.update_one(
@@ -5349,7 +5430,8 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
         commission = resolve_commission(settings, store_owner, supplier)
         fee = compute_fee(total, commission)
         order_documents.append({
-            "id": order_uuid, "order_no": "ORD-" + order_uuid[:8].upper(), "source": "app",
+            "_id": f"checkout:{order_uuid}", "id": order_uuid,
+            "order_no": "ORD-" + order_uuid[:8].upper(), "source": "app",
             "retailer_id": owner_id,             "retailer_name": store_owner.get("business_name", user["business_name"]),
             "retailer_tax_id": store_owner.get("identification_number", ""),
             "retailer_establishment": store_owner.get("establishment_type", ""),
@@ -5383,6 +5465,17 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
         out_of_stock_detail="Stock changed while starting checkout. Please review your cart.",
     )
 
+    reconciliation = {
+        "_id": payment_id,
+        **_checkout_reconciliation_identity(gateway, owner_id, amount, order_documents, reserved_items),
+        "status": "awaiting_bank_confirmation", "orders_state": "stored", "created_at": now_iso(),
+    }
+    try:
+        await _insert_orders_with_suspension_guard(order_documents, reconciliation)
+    except Exception:
+        await restore_inventory(reserved_items)
+        raise
+
     try:
         if gateway == "tbc":
             pay_id, provider_response = await create_tbc_payment(
@@ -5408,7 +5501,6 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
                 payment_id, amount, return_url, bog_callback_url(), basket_items
             )
             approval_url = provider_response["_links"]["redirect"]["href"]
-        await db.orders.insert_many(order_documents)
         await db.bank_payments.insert_one({
             "id": payment_id, "pay_id": pay_id, "gateway": gateway, "retailer_id": owner_id,
             "order_ids": [order["id"] for order in order_documents],
@@ -5416,6 +5508,12 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
             "status": "Pending", "provider_status": "Created", "created_at": now_iso(),
             "updated_at": now_iso(),
         })
+        result = await db.checkout_reconciliations.update_one(
+            {"_id": payment_id, "status": "awaiting_bank_confirmation"},
+            {"$set": {"status": "bank_checkout_created", "updated_at": now_iso()}},
+        )
+        if result.matched_count != 1:
+            raise HTTPException(503, f"Checkout state could not be confirmed. Reference: {payment_id}")
         await log_financial_event(
             "bank_payment_pending", user, "bank_payment", payment_id,
             status="pending", amount=amount, currency="GEL", gateway=gateway,
@@ -5437,6 +5535,10 @@ async def _start_bank_checkout(gateway: str, body: OrderIn, request: Request, us
             )
         await db.orders.delete_many({f"{gateway}_payment_id": payment_id})
         await db.bank_payments.delete_one({"id": payment_id})
+        await db.checkout_reconciliations.update_one(
+            {"_id": payment_id, "status": "awaiting_bank_confirmation"},
+            {"$set": {"status": "checkout_failed", "updated_at": now_iso()}},
+        )
         logger.exception("Could not initiate %s checkout", gateway.upper())
         raise HTTPException(502, "Could not start bank payment. Please try again.")
 
@@ -7447,12 +7549,13 @@ async def create_external_order(
     order_id = str(uuid.uuid4())
     order_no = "EXT-" + order_id[:8].upper()
     item_product_id = str(uuid.uuid4())
+    reserved_items = []
     if body.product_id:
         product = await db.products.find_one({"id": body.product_id, "supplier_id": owner_id}, {"_id": 0, "id": 1})
         if not product:
             raise HTTPException(404, "Product not found.")
         item_product_id = product["id"]
-        await deduct_inventory(
+        reserved_items = await deduct_inventory(
             [{"supplier_id": owner_id, "product_id": item_product_id,
               "warehouse_id": routed_warehouse_id, "quantity": body.quantity}],
             sale_source="external", reference=order_no,
@@ -7502,7 +7605,11 @@ async def create_external_order(
         "created_at": now_iso(),
         "updated_at": now_iso(),
     }
-    await db.orders.insert_one(dict(order))
+    try:
+        await _insert_orders_with_suspension_guard([order])
+    except Exception:
+        await restore_inventory(reserved_items)
+        raise
     return clean(order)
 
 
@@ -9085,7 +9192,8 @@ VALID_STATUS = ["Pending Payment", "Pending", "Processing", "In Transit", "Deliv
 
 async def apply_order_status(order: dict, status: str, actor_is_retailer: bool = False,
                              reason: Optional[str] = None, rejected: bool = False,
-                             expected_status: Optional[str] = None) -> bool:
+                             expected_status: Optional[str] = None,
+                             enforce_supplier_access: bool = False) -> bool:
     if order.get("payment_method") == "consignment" and order.get("status") == "Cancelled" and status != "Cancelled":
         raise HTTPException(409, "გაუქმებული კონსიგნაციური შეკვეთის ხელახლა გააქტიურება დაუშვებელია.")
     now = now_iso()
@@ -9113,7 +9221,19 @@ async def apply_order_status(order: dict, status: str, actor_is_retailer: bool =
         query["status"] = expected_status
     elif order.get("payment_method") == "consignment" and status != "Cancelled":
         query["status"] = {"$ne": "Cancelled"}
-    result = await db.orders.update_one(query, {"$set": set_fields})
+    if enforce_supplier_access:
+        async def commit(session):
+            await _guard_supplier_order_writes([order["supplier_id"]], session)
+            return await db.orders.update_one(query, {"$set": set_fields}, session=session)
+
+        try:
+            async with await client.start_session() as session:
+                result = await session.with_transaction(commit)
+        except PyMongoError as error:
+            logger.exception("Could not atomically update distributor order status")
+            raise HTTPException(503, "Order status could not be confirmed; retry.") from error
+    else:
+        result = await db.orders.update_one(query, {"$set": set_fields})
     if result.modified_count != 1:
         return False
     if status == "Cancelled" and (order.get("invoice_id") or order.get("commission_settled")):
@@ -9168,7 +9288,11 @@ async def update_order_status(oid: str, body: StatusUpdate, user: dict = Depends
             selected_warehouse_id and order.get("warehouse_id") != selected_warehouse_id
         ):
             raise HTTPException(404, "Order not found")
-        if user.get("billing_frozen") and status != "Cancelled":
+        supplier = await db.users.find_one(
+            {"id": supplier_owner_id(user), "role": "supplier"},
+            {"_id": 0, "status": 1, "billing_frozen": 1},
+        )
+        if supplier and (supplier.get("status") == "suspended" or supplier.get("billing_frozen")) and status != "Cancelled":
             raise HTTPException(403, "Account frozen due to an overdue commission invoice. Settle the outstanding invoice to resume accepting orders.")
         if rejected and order.get("status") != "Pending":
             raise HTTPException(409, "Only NEW orders can be rejected.")
@@ -9187,7 +9311,11 @@ async def update_order_status(oid: str, body: StatusUpdate, user: dict = Depends
         raise HTTPException(403, "Not allowed")
     if order.get("payment_method") in {"tbc", "bog"} and order.get("payment_status") != "Succeeded":
         raise HTTPException(409, "Order actions are unavailable until the bank confirms payment.")
-    await apply_order_status(order, status, user["role"] == "retailer", (body.reason or "").strip() or None, rejected)
+    await apply_order_status(
+        order, status, user["role"] == "retailer", (body.reason or "").strip() or None, rejected,
+        enforce_supplier_access=(user["role"] == "supplier" and status != "Cancelled")
+        or (user["role"] == "admin" and status == "Processing"),
+    )
     if user["role"] == "admin":
         for owner_id in {order.get("supplier_id"), order.get("retailer_id")} - {None, ""}:
             await record_account_activity(owner_id, "admin_order_status_changed", user["id"], oid)
@@ -9286,7 +9414,11 @@ async def bulk_update_order_status(body: BulkStatusIn, user: dict = Depends(requ
     }
     if requested not in rules:
         raise HTTPException(400, "Bulk status must be APPROVED, IN_TRANSIT or REJECTED.")
-    if user.get("billing_frozen"):
+    supplier = await db.users.find_one(
+        {"id": supplier_owner_id(user), "role": "supplier"},
+        {"_id": 0, "status": 1, "billing_frozen": 1},
+    )
+    if supplier and (supplier.get("status") == "suspended" or supplier.get("billing_frozen")):
         raise HTTPException(403, "Account frozen due to an overdue commission invoice.")
     orders = {order["id"]: order for order in await _supplier_orders_for_bulk(user, body.order_ids)}
     updated, skipped = [], []
@@ -9302,6 +9434,7 @@ async def bulk_update_order_status(body: BulkStatusIn, user: dict = Depends(requ
             await apply_order_status(
                 order, STATUS_BY_LIFECYCLE[requested], False,
                 (body.reason or "").strip() or None, requested == "REJECTED",
+                enforce_supplier_access=requested != "REJECTED",
             )
             updated.append(order_id)
     return {"updated": updated, "skipped": skipped}
@@ -10439,11 +10572,24 @@ async def admin_user_overview(
             (product_page - 1) * page_size
         ).limit(page_size).to_list(page_size)
         paid = unpaid = unbilled = checkout_paid = moneylib.ZERO
-        async for invoice in db.invoices.find({"supplier_id": uid}, {"_id": 0, "amount": 1, "status": 1}):
+        overdue_invoices = []
+        async for invoice in db.invoices.find({"supplier_id": uid}, {
+            "_id": 0, "id": 1, "invoice_no": 1, "amount": 1, "paid_amount": 1, "status": 1, "due_date": 1,
+        }):
             if invoice.get("status") == "paid":
                 paid += moneylib.q(invoice.get("amount"))
             else:
-                unpaid += moneylib.q(invoice.get("amount"))
+                balance = max(
+                    moneylib.ZERO,
+                    moneylib.q(invoice.get("amount")) - moneylib.amount_or_zero(invoice.get("paid_amount")),
+                )
+                unpaid += balance
+                if effective_status(invoice) == "overdue":
+                    overdue_invoices.append({
+                        "id": invoice.get("id"), "invoice_no": invoice.get("invoice_no"),
+                        "due_date": invoice.get("due_date"),
+                        "balance": moneylib.as_json(balance),
+                    })
         async for order in db.orders.find({
             "supplier_id": uid, "status": "Delivered", "external_order": {"$ne": True},
             "source": {"$ne": "external"},
@@ -10460,6 +10606,7 @@ async def admin_user_overview(
             "paid": moneylib.as_json(paid + checkout_paid),
             "unpaid_invoices": moneylib.as_json(unpaid),
             "unbilled_delivered": moneylib.as_json(unbilled),
+            "overdue_invoices": overdue_invoices,
         }
     return safeguards.redact({
         "user": admin_user_document(target, include_admin_fields=True),
@@ -10564,13 +10711,19 @@ async def set_user_status(uid: str, body: StatusUpdate, user: dict = Depends(req
                     "status": body.status, "active": body.status == "active", "status_updated_at": changed_at,
                     "status_updated_by": user["id"], "status_reason": body.reason or "",
                 }
-                res = await db.users.update_one({"id": uid}, {
+                if target.get("role") == "supplier":
+                    update["suspension_source"] = "manual" if body.status == "suspended" else None
+                status_update = {
                     "$set": update,
                     "$push": {"account_status_history": {
                         "previous_status": previous_status, "status": body.status, "reason": safe_reason,
                         "changed_at": changed_at, "changed_by": user["id"], "changed_by_name": user.get("name", ""),
+                        "source": "manual",
                     }},
-                }, session=session)
+                }
+                if target.get("role") == "supplier":
+                    status_update["$inc"] = {"suspension_revision": 1}
+                res = await db.users.update_one({"id": uid}, status_update, session=session)
                 if res.matched_count == 0:
                     raise HTTPException(409, "Account changed concurrently; refresh and retry.")
                 await db.admin_audit_logs.insert_one({
@@ -10596,6 +10749,8 @@ async def set_user_status(uid: str, body: StatusUpdate, user: dict = Depends(req
         raise HTTPException(503, "Account update could not be confirmed; refresh and check the audit log.") from error
     if notification:
         web_push.schedule(db, notification)
+    if target.get("role") == "supplier" and body.status == "active":
+        await recompute_freeze(uid)
     return {"ok": True, "email_status": "pending" if target.get("email") else "unavailable"}
 
 
@@ -12480,11 +12635,77 @@ def billing_should_freeze(invs: list, settings: dict) -> bool:
     return False
 
 
+async def _notify_automatic_suspension(supplier_id, overdue, event):
+    amount = moneylib.total_sum(
+        max(moneylib.ZERO, moneylib.q(invoice.get("amount")) - moneylib.amount_or_zero(invoice.get("paid_amount")))
+        for invoice in overdue
+    )
+    numbers = ", ".join(str(invoice.get("invoice_no") or invoice["id"]) for invoice in overdue)
+    await notify(
+        supplier_id,
+        f"ვადაგადაცილებული ინვოისები: {numbers}. გადასახდელი თანხა: ₾{moneylib.as_json(amount):.2f}. "
+        "თქვენი ანგარიში დროებით შეზღუდულია დავალიანების გამო.",
+        "billing", notification_id=f"suspension-{event['id']}",
+    )
+
+
 async def recompute_freeze(supplier_id):
-    invs = await db.invoices.find({"supplier_id": supplier_id}, {"_id": 0}).to_list(500)
-    frozen = billing_should_freeze(invs, await get_settings())
-    await db.users.update_one({"id": supplier_id}, {"$set": {"billing_frozen": frozen}})
-    return frozen
+    for _ in range(20):
+        supplier = await db.users.find_one({"id": supplier_id, "role": "supplier"}, {"_id": 0})
+        if not supplier:
+            raise HTTPException(404, "Distributor not found.")
+        invoices = await db.invoices.find({"supplier_id": supplier_id}, {"_id": 0}).to_list(None)
+        overdue = [invoice for invoice in invoices if effective_status(invoice) == "overdue"]
+        current = supplier.get("status", "active")
+        source = supplier.get("suspension_source")
+        transition = None
+        if overdue and current == "active":
+            transition = "suspended"
+        elif not overdue and current == "suspended" and source == "automatic":
+            transition = "active"
+        frozen = bool(overdue) or current == "suspended"
+        update = {"billing_frozen": frozen}
+        event = None
+        if transition:
+            now = now_iso()
+            reason = "ვადაგადაცილებული საკომისიოს ინვოისი" if overdue else ""
+            update.update({
+                "status": transition, "active": transition == "active",
+                "suspension_source": "automatic" if overdue else None,
+                "status_reason": reason, "status_updated_at": now, "status_updated_by": "system",
+                "billing_frozen": bool(overdue),
+            })
+            event = {
+                "id": str(uuid.uuid4()), "previous_status": current, "status": transition,
+                "reason": reason, "source": "automatic", "changed_at": now,
+                "changed_by": "system", "changed_by_name": "System",
+            }
+        selector = {"id": supplier_id, "role": "supplier"}
+        selector["suspension_revision"] = (
+            supplier["suspension_revision"] if "suspension_revision" in supplier else {"$exists": False}
+        )
+        change = {"$set": update, "$inc": {"suspension_revision": 1}}
+        if event:
+            change["$push"] = {"account_status_history": event}
+        result = await db.users.update_one(selector, change)
+        if not result.matched_count:
+            continue
+        if event and overdue:
+            await _notify_automatic_suspension(supplier_id, overdue, event)
+        elif event:
+            await notify(
+                supplier_id, "ვადაგადაცილებული დავალიანება დაფარულია. შეკვეთების მიღება განახლდა.",
+                "billing", notification_id=f"reactivation-{event['id']}",
+            )
+        elif source == "automatic" and overdue and current == "suspended":
+            history = supplier.get("account_status_history") or []
+            previous = next((entry for entry in reversed(history)
+                             if entry.get("source") == "automatic" and entry.get("status") == "suspended"
+                             and entry.get("id")), None)
+            if previous:
+                await _notify_automatic_suspension(supplier_id, overdue, previous)
+        return update["billing_frozen"]
+    raise HTTPException(409, "Distributor billing status changed concurrently; retry.")
 
 
 def invoice_payment_link(invoice_id: str) -> str:
@@ -12782,6 +13003,7 @@ async def _gather_limited(coroutines, limit: int = 10):
 async def do_billing_check():
     now = datetime.now(timezone.utc)
     today = now.date().isoformat()
+    await check_distributor_suspensions()
     settings = await get_settings()
     lead_days = int(settings.get("billing_reminder_days") or 2)
     invs = await db.invoices.find({"status": {"$ne": "paid"}}, {"_id": 0}).to_list(2000)
@@ -12868,10 +13090,26 @@ async def do_billing_check():
                 "due_soon_reminder_email_status": email_status,
             }})
             reminded.append(inv["invoice_no"])
-    all_sups = await db.users.find({"role": "supplier"}, {"_id": 0, "id": 1}).to_list(1000)
-    for sup in all_sups:
-        await recompute_freeze(sup["id"])
     return reminded
+
+
+async def check_distributor_suspensions():
+    async for supplier in db.users.find({"role": "supplier"}, {"_id": 0, "id": 1}):
+        try:
+            await recompute_freeze(supplier["id"])
+        except (HTTPException, PyMongoError, TypeError, ValueError):
+            logger.exception("Could not reconcile distributor suspension for %s", supplier["id"])
+
+
+async def suspension_scheduler_loop():
+    while True:
+        try:
+            await check_distributor_suspensions()
+        except asyncio.CancelledError:
+            raise
+        except PyMongoError:
+            logger.exception("Distributor suspension check failed")
+        await asyncio.sleep(60)
 
 
 async def billing_scheduler_loop():
@@ -12973,6 +13211,8 @@ async def settle_invoice_payment(
     """Mark an invoice paid (idempotent); returns the stored invoice."""
     if inv.get("status") == "paid":
         return inv
+    if amount is not None and moneylib.q(amount) < moneylib.q(inv.get("amount")):
+        raise HTTPException(409, "Partial payment cannot settle the invoice.")
     fields = {
         "status": "paid", "paid_at": now_iso(), "paid_via": paid_via,
         "payment_reference": reference or inv.get("payment_reference", ""),
@@ -14138,6 +14378,7 @@ async def startup():
     app.state.index_task = asyncio.create_task(run_background_startup())
     if os.environ.get("BILLING_SCHEDULER", "1") != "0":
         app.state.billing_task = asyncio.create_task(billing_scheduler_loop())
+        app.state.suspension_task = asyncio.create_task(suspension_scheduler_loop())
         app.state.promo_task = asyncio.create_task(promotion_expiry_loop())
         if os.environ.get("IMAGE_BACKFILL", "1") != "0":
             app.state.image_task = asyncio.create_task(product_images.image_backfill_loop(db))
@@ -14149,6 +14390,9 @@ async def shutdown():
     task = getattr(app.state, "billing_task", None)
     if task:
         task.cancel()
+    suspension_task = getattr(app.state, "suspension_task", None)
+    if suspension_task:
+        suspension_task.cancel()
     promo_task = getattr(app.state, "promo_task", None)
     if promo_task:
         promo_task.cancel()

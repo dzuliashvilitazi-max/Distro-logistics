@@ -6,6 +6,7 @@ import DistributorCategoryBadges from "@/components/DistributorCategoryBadges";
 import { useCart } from "@/context/CartContext";
 import { useSearchParams } from "react-router-dom";
 import { useI18n } from "@/context/I18nContext";
+import { DistributorOrderControl } from "@/components/SuspensionNotice";
 import { useAuth } from "@/context/AuthContext";
 import { categoryKey } from "@/lib/i18n";
 import { normalizeEntityType, SECTOR_CATEGORY_MAPPING } from "@/lib/businessEntity";
@@ -312,6 +313,7 @@ export default function Catalog() {
               <span className="flex items-center gap-2.5"><LogoAvatar logo={distributor.logo_url} name={distributor.business_name} className="h-9 w-9 shrink-0 text-sm" /><span className="font-semibold">{distributor.business_name}</span></span>
               <span className="mt-2 text-xs text-muted-foreground">{distributor.cities?.some((value) => ["all", "ყველა"].includes(value.toLowerCase())) ? t("catalog.allCities") : distributor.cities?.join(", ") || distributor.city}</span>
               <span className="mt-2 font-mono text-[11px] text-muted-foreground">{distributor.product_count} {t("catalog.productsCount")}</span>
+              {distributor.status === "suspended" && <span className="mt-2 text-xs font-semibold text-rose-500">შეჩერებულია</span>}
               <DistributorCategoryBadges categories={distributor.categories} />
             </button>
           ))}
@@ -366,7 +368,7 @@ export default function Catalog() {
                 const blockReason = p.order_block_reason || storeConnection?.order_blocked_reason;
                 const blockDebt = p.order_blocked_debt_amount ?? storeConnection?.order_blocked_debt_amount;
                 const storeOfferActive = Boolean(p.active_offer && p.active_offer_applied !== false);
-                const canOrder = approvedIds.includes(p.supplier_id) && !orderBlocked;
+                const canOrder = approvedIds.includes(p.supplier_id) && !orderBlocked && !p.supplier_suspended;
                 const isPending = pendingIds.includes(p.supplier_id);
                 return (
                   <div key={p.id} data-testid={`product-card-${p.id}`} className="group flex h-full min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-border bg-card transition-all duration-200 hover:border-primary/40 hover:shadow-lg">
@@ -401,11 +403,12 @@ export default function Catalog() {
                           <span className="relative z-10 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-primary/10 px-2 py-1 font-mono text-[10px] font-semibold text-primary"><Layers className="h-3 w-3" />{p.tier_pricing?.length || 1} {t("catalog.tiers")}</span>
                         </div>
                         <div className="mt-4 flex flex-col gap-2">
-                          <Button className="w-full" disabled={!canOrder || p.stock <= 0} onClick={() => setSelected(p)} data-testid={`order-product-${p.id}`}>
+                          <DistributorOrderControl suspended={p.supplier_suspended}><Button className="w-full" disabled={!canOrder || p.stock <= 0} onClick={() => setSelected(p)} data-testid={`order-product-${p.id}`}>
                             {orderBlocked ? "შეკვეთა შეზღუდულია" : canOrder ? t("catalog.addToCart") : isPending ? t("catalog.connectionPending") : t("catalog.requestConnection")}
-                          </Button>
-                          {orderBlocked ? <p className="text-center text-[11px] text-rose-500">{blockReason || "მაღაზიის შეკვეთები გაყინულია"}{Number(blockDebt || 0) > 0 ? ` · ₾${Number(blockDebt).toFixed(2)}` : ""}</p>
-                            : !canOrder && <p className="text-center text-[11px] text-muted-foreground">{t("catalog.connectionRequired")}</p>}
+                          </Button></DistributorOrderControl>
+                          {!p.supplier_suspended && (orderBlocked ? <p className="text-center text-[11px] text-rose-500">{blockReason || "მაღაზიის შეკვეთები გაყინულია"}{Number(blockDebt || 0) > 0 ? ` · ₾${Number(blockDebt).toFixed(2)}` : ""}</p>
+                            : !canOrder && <p className="text-center text-[11px] text-muted-foreground">{t("catalog.connectionRequired")}</p>
+                          )}
                           {canOrder && (
                             <Button className="h-auto w-full whitespace-normal py-2 text-center text-xs" variant="outline" onClick={() => setNegotiatingProduct(p)} data-testid={`negotiate-price-${p.id}`}>
                               სპეციალური ფასის მოთხოვნა / შევაჭრება

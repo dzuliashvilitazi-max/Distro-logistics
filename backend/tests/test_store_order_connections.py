@@ -20,7 +20,7 @@ ORDER_BODY = {
 
 
 @pytest.fixture
-def order_client(monkeypatch):
+def order_client(monkeypatch, mock_guarded_order_insert):
     database = AsyncMongoMockClient()["store_order_connections_test"]
 
     async def seed():
@@ -37,6 +37,7 @@ def order_client(monkeypatch):
 
     asyncio.run(seed())
     monkeypatch.setattr(server, "db", database)
+    mock_guarded_order_insert(database)
     monkeypatch.setattr(server, "get_settings", lambda: asyncio.sleep(0, result={
         "fee_type": "percent", "fee_value": 0, "fee_payer": "supplier",
     }))
@@ -66,6 +67,22 @@ def test_store_cannot_create_order_before_connection_approval(order_client):
 
     assert response.status_code == 403
     assert response.json()["detail"]["code"] == "CONNECTION_REQUIRED"
+    assert asyncio.run(database.orders.count_documents({})) == 0
+
+
+def test_suspended_distributor_remains_visible_but_cannot_receive_orders(order_client):
+    client, database = order_client
+    asyncio.run(database.store_distributor_connections.insert_one({
+        "id": "connection-1", "store_id": "store-1", "distributor_id": "distributor-1",
+        "status": "APPROVED",
+    }))
+    asyncio.run(database.users.update_one({"id": "distributor-1"}, {"$set": {"status": "suspended"}}))
+    connections = client.get("/api/connections/mine")
+    assert connections.status_code == 200
+    assert connections.json()[0]["distributor"]["status"] == "suspended"
+    response = client.post("/api/orders", json=ORDER_BODY)
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "DISTRIBUTOR_SUSPENDED"
     assert asyncio.run(database.orders.count_documents({})) == 0
 
 

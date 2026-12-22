@@ -29,6 +29,42 @@ def test_suspending_business_prevents_staff_api_access(database):
     assert response.status_code == 403
 
 
+def test_suspended_distributor_owner_can_log_in_and_access_dashboard(database):
+    async def setup():
+        await database.users.insert_one({
+            "id": "supplier", "role": "supplier", "status": "suspended", "active": False,
+            "email": "supplier@example.com", "email_verified": True,
+            "password_hash": server.hash_password("correct-password"),
+        })
+
+    asyncio.run(setup())
+    api = TestClient(server.app)
+    response = api.post("/api/auth/login", json={
+        "email": "supplier@example.com", "password": "correct-password",
+    })
+    assert response.status_code == 200
+    headers = {"Authorization": f"Bearer {response.json()['token']}"}
+    me = api.get("/api/auth/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["status"] == "suspended"
+    assert api.get("/api/analytics/supplier", headers=headers).status_code == 200
+
+
+def test_suspended_supplier_staff_cannot_log_in(database):
+    async def setup():
+        await database.users.insert_many([
+            {"id": "owner", "role": "supplier", "status": "active"},
+            {"id": "staff", "role": "supplier", "supplier_id": "owner",
+             "status": "suspended", "active": False},
+        ])
+
+    asyncio.run(setup())
+    response = TestClient(server.app).get(
+        "/api/auth/me", headers={"Authorization": f"Bearer {server.create_token('staff')}"},
+    )
+    assert response.status_code == 403
+
+
 def test_legacy_business_without_status_keeps_staff_access(database):
     async def setup():
         await database.users.insert_many([

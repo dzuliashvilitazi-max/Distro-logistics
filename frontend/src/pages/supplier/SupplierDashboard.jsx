@@ -15,6 +15,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { ApiIntegrations } from "@/components/ApiIntegrations";
 import SmartInventoryWidget from "@/components/SmartInventoryWidget";
 import LiveDriverMap from "@/components/LiveDriverMap";
+import { SupplierSuspensionBanner } from "@/components/SuspensionNotice";
 
 function ExternalSaleDialog({ open, onOpenChange, ownerId, onSaved, canManageSync }) {
   const { t } = useI18n();
@@ -121,6 +122,17 @@ export default function SupplierDashboard() {
   const [granularity, setGranularity] = useState("daily");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [accountStatus, setAccountStatus] = useState(user?.supplier_account_status || user?.status);
+
+  useEffect(() => {
+    let active = true;
+    const refreshStatus = () => api.get("/auth/me")
+      .then(({ data }) => { if (active) setAccountStatus(data.supplier_account_status || data.status); })
+      .catch((error) => { if (active) console.error("Could not refresh distributor status:", error); });
+    refreshStatus();
+    const timer = window.setInterval(refreshStatus, 30000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -142,20 +154,24 @@ export default function SupplierDashboard() {
     return () => { active = false; };
   }, [retry, t, granularity, dateFrom, dateTo]);
 
-  if (!a && !loadError) return <div className="h-64 animate-pulse rounded-lg bg-secondary" />;
+  if (!a && !loadError) return <div className="space-y-6"><SupplierSuspensionBanner suspended={accountStatus === "suspended"} /><div className="h-64 animate-pulse rounded-lg bg-secondary" /></div>;
   if (!a) {
     return (
-      <div className="rounded-lg border border-border bg-card p-6 text-center">
+      <div className="space-y-4">
+        <SupplierSuspensionBanner suspended={accountStatus === "suspended"} />
+        <div className="rounded-lg border border-border bg-card p-6 text-center">
         <p className="text-sm text-muted-foreground">{t("sup.loadError")}</p>
         <button type="button" onClick={() => setRetry((value) => value + 1)} className="mt-4 rounded-md border border-border px-4 py-2 text-sm font-medium transition-colors hover:border-highlight">
           {t("common.retry")}
         </button>
+        </div>
       </div>
     );
   }
 
   return (
     <div className="space-y-6">
+      <SupplierSuspensionBanner suspended={accountStatus === "suspended"} />
       {ibanMissing && (
         <div role="alert" data-testid="iban-missing-banner" className="flex flex-wrap items-center gap-3 rounded-lg border border-processing/40 bg-processing/10 p-4 text-sm">
           <AlertTriangle className="h-5 w-5 shrink-0 text-processing" />

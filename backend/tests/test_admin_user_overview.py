@@ -67,6 +67,20 @@ def test_overview_requires_admin(api):
     assert api.get("/api/admin/users/supplier/overview").status_code == 403
 
 
+def test_overview_reports_remaining_overdue_debt(api):
+    asyncio.run(server.db.invoices.update_one(
+        {"id": "unpaid"},
+        {"$set": {"paid_amount": 2, "due_date": "2020-01-01T00:00:00+00:00"}},
+    ))
+    response = api.get("/api/admin/users/supplier/overview")
+    assert response.status_code == 200
+    billing = response.json()["billing"]
+    assert billing["unpaid_invoices"] == 5
+    assert billing["overdue_invoices"] == [{
+        "id": "unpaid", "invoice_no": None, "due_date": "2020-01-01T00:00:00+00:00", "balance": 5,
+    }]
+
+
 def test_admin_responses_mask_nested_bank_account_ibans(api):
     asyncio.run(server.db.users.update_one({"id": "supplier"}, {"$set": {
         "iban": "GE29NB0000000101904917",

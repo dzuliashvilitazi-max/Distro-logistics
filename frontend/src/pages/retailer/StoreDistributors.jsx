@@ -18,6 +18,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { ArrowLeft, Check, Package, X } from "lucide-react";
 import { toast } from "sonner";
 import { useI18n } from "@/context/I18nContext";
+import { DistributorOrderControl } from "@/components/SuspensionNotice";
 
 export default function StoreDistributors() {
   const { t } = useI18n();
@@ -211,6 +212,7 @@ export default function StoreDistributors() {
                   <span>{c.distributor?.city}</span>
                   {Number(c.discount_percent) > 0 && <Badge variant="secondary">-{Number(c.discount_percent)}%</Badge>}
                 </span>
+                {c.distributor?.status === "suspended" && <span className="mt-2 text-xs font-semibold text-rose-500">შეჩერებულია</span>}
               </button>
               {(c.distributor?.categories?.length > 0 || c.distributor?.product_count != null || String(c.distributor?.description || "").trim()) && <div className="space-y-2 border-t border-border px-4 py-3">
                 {c.distributor?.categories?.length > 0 && <div>
@@ -310,9 +312,9 @@ export default function StoreDistributors() {
                       </>}
                     <p className="line-clamp-1 break-all text-xs text-muted-foreground">{t("catalog.unit")}: {p.unit || "—"}</p>
                     {p.moq != null && <p className="line-clamp-1 break-all font-mono text-[11px] text-muted-foreground">{t("catalog.moq")} {p.moq}{p.unit ? ` ${p.unit}` : ""}</p>}
-                    <Button className="mt-3 h-auto min-h-10 w-full whitespace-normal text-center text-xs" disabled={stockRefreshError || status === "out" || status === "unknown" || p.isLocked || p.can_order === false || Number(p.moq || 1) > Number(p.stock)} onClick={() => setOrderProduct(p)} data-testid={`exclusive-order-${p.id}`}>
+                    <DistributorOrderControl suspended={p.supplier_suspended}><Button className="mt-3 h-auto min-h-10 w-full whitespace-normal text-center text-xs" disabled={stockRefreshError || status === "out" || status === "unknown" || p.isLocked || p.can_order === false || Number(p.moq || 1) > Number(p.stock)} onClick={() => setOrderProduct(p)} data-testid={`exclusive-order-${p.id}`}>
                       {t("catalog.addToCart")}
-                    </Button>
+                    </Button></DistributorOrderControl>
                   </div>
                 </div>
               </div>
